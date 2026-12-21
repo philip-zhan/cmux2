@@ -1,20 +1,23 @@
 import AppKit
 import Bonsplit
+import CmuxBrowser
 import CmuxControlSocket
+import CmuxPanes
 import Foundation
 
-/// The pane-domain witnesses are the byte-faithful bodies of the former
-/// `v2Pane*` dispatchers, minus the per-read `v2MainSync` hop: the coordinator
-/// already runs on the main actor inside the socket-command policy scope, so each
-/// hop would re-apply the identical thread-local focus-allowance stack — a no-op.
-///
-/// App-coupled resolution (`resolveTabManager(routing:)`, `v2LocatePane`,
-/// `v2ResolveWindowId`, the Bonsplit layout, the split-resize candidate
-/// collection) stays here; the seam exposes only Sendable snapshots and
-/// resolution enums.
+/// Pane-domain witnesses keep app-coupled topology resolution in the app while
+/// the main-actor coordinator owns command parsing and response shaping.
 extension TerminalController: ControlPaneContext {
     func controlPaneRoutingResolvesTabManager(routing: ControlRoutingSelectors) -> Bool {
         resolveTabManager(routing: routing) != nil
+    }
+
+    func controlPaneResizeInvalidParametersMessage() -> String {
+        String(localized: "socket.pane.resize.invalidParameters", defaultValue: "Invalid pane resize parameters")
+    }
+
+    func controlPaneSurfaceNotFoundMessage() -> String {
+        String(localized: "socket.pane.error.surfaceNotFound", defaultValue: "Surface not found")
     }
 
     // MARK: - Routing helpers
@@ -26,14 +29,19 @@ extension TerminalController: ControlPaneContext {
         tabManager: TabManager
     ) -> Workspace? {
         if let wsId = routing.workspaceID {
-            guard !AppDelegate.isGlobalDockOwnerId(wsId) else { return nil }
+            guard !AppDelegate.isWindowDockRoutingId(wsId) else { return nil }
             return tabManager.tabs.first(where: { $0.id == wsId })
         }
         if let surfaceId = routing.surfaceID {
             if let workspace = tabManager.tabs.first(where: { $0.panels[surfaceId] != nil }) {
                 return workspace
             }
-            guard globalDockContainingPanel(surfaceId) == nil else { return nil }
+            if let workspace = tabManager.tabs.first(where: {
+                $0.remoteTmuxControlPane(surfaceID: surfaceId) != nil
+            }) {
+                return workspace
+            }
+            guard windowDockContainingPanel(surfaceId) == nil else { return nil }
             return tabManager.tabs.first(where: { $0.containsDockPanel(surfaceId) })
         }
         if let paneId = routing.paneID {
@@ -41,7 +49,12 @@ extension TerminalController: ControlPaneContext {
                 guard located.tabManager === tabManager else { return nil }
                 return located.workspace
             }
-            guard globalDockContainingPane(paneId) == nil else { return nil }
+            if let workspace = tabManager.tabs.first(where: {
+                $0.remoteTmuxControlPane(paneID: paneId) != nil
+            }) {
+                return workspace
+            }
+            guard windowDockContainingPane(paneId) == nil else { return nil }
             if let located = locateDockPane(paneId), located.tabManager === tabManager {
                 return located.workspace
             }
@@ -56,115 +69,18 @@ extension TerminalController: ControlPaneContext {
         guard let tabManager = resolveTabManager(routing: routing) else {
             return nil
         }
-        if let dock = globalDockForRouting(routing) {
+        if let dock = windowDockForRouting(routing, tabManager: tabManager) {
             return controlDockPaneList(dock: dock, tabManager: tabManager)
         }
         guard let ws = resolveWorkspace(routing: routing, tabManager: tabManager) else { return nil }
 
-        let focusedPaneId = ws.bonsplitController.focusedPaneId
         let snapshot = ws.bonsplitController.layoutSnapshot()
-        let geometryByPaneId = Dictionary(
-            snapshot.panes.map { ($0.paneId, $0.frame) },
-            uniquingKeysWith: { first, _ in first }
-        )
-
-        let panes: [ControlPaneSummary] = ws.bonsplitController.allPaneIds.map { paneId in
-            let tabs = ws.bonsplitController.tabs(inPane: paneId)
-            let surfaceUUIDs: [UUID] = tabs.compactMap { ws.panelIdFromSurfaceId($0.id) }
-            let selectedTab = ws.bonsplitController.selectedTab(inPane: paneId)
-            let selectedSurfaceUUID = selectedTab.flatMap { ws.panelIdFromSurfaceId($0.id) }
-
-            let pixelFrame: ControlPanePixelFrame? = geometryByPaneId[paneId.id.uuidString].map { frame in
-                ControlPanePixelFrame(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
-            }
-
-            var gridSize: ControlPaneGridSize?
-            if let panelUUID = selectedSurfaceUUID,
-               let panel = ws.panels[panelUUID] as? TerminalPanel,
-               panel.surface.hasLiveSurface,
-               let ghosttySurface = panel.surface.surface {
-                let size = ghostty_surface_size(ghosttySurface)
-                if size.columns > 0 && size.rows > 0 {
-                    gridSize = ControlPaneGridSize(
-                        columns: Int(size.columns),
-                        rows: Int(size.rows),
-                        cellWidthPx: Int(size.cell_width_px),
-                        cellHeightPx: Int(size.cell_height_px)
-                    )
-                }
-            }
-
-            return ControlPaneSummary(
-                paneID: paneId.id,
-                isFocused: paneId == focusedPaneId,
-                surfaceIDs: surfaceUUIDs,
-                selectedSurfaceID: selectedSurfaceUUID,
-                pixelFrame: pixelFrame,
-                gridSize: gridSize
-            )
-        }
-
-        let windowId = v2ResolveWindowId(tabManager: tabManager)
         return ControlPaneListSnapshot(
             workspaceID: ws.id,
-            windowID: windowId,
-            panes: panes,
-            containerWidth: snapshot.containerFrame.width,
-            containerHeight: snapshot.containerFrame.height
-        )
-    }
-
-    private func controlDockPaneList(
-        dock: DockSplitStore,
-        tabManager: TabManager
-    ) -> ControlPaneListSnapshot {
-        let focusedPaneId = dock.bonsplitController.focusedPaneId
-        let snapshot = dock.bonsplitController.layoutSnapshot()
-        let geometryByPaneId = Dictionary(
-            snapshot.panes.map { ($0.paneId, $0.frame) },
-            uniquingKeysWith: { first, _ in first }
-        )
-
-        let panes: [ControlPaneSummary] = dock.bonsplitController.allPaneIds.map { paneId in
-            let tabs = dock.bonsplitController.tabs(inPane: paneId)
-            let surfaceUUIDs: [UUID] = tabs.compactMap { dock.panel(for: $0.id)?.id }
-            let selectedTab = dock.bonsplitController.selectedTab(inPane: paneId)
-            let selectedSurfaceUUID = selectedTab.flatMap { dock.panel(for: $0.id)?.id }
-
-            let pixelFrame: ControlPanePixelFrame? = geometryByPaneId[paneId.id.uuidString].map { frame in
-                ControlPanePixelFrame(x: frame.x, y: frame.y, width: frame.width, height: frame.height)
-            }
-
-            var gridSize: ControlPaneGridSize?
-            if let panelUUID = selectedSurfaceUUID,
-               let panel = dock.panels[panelUUID] as? TerminalPanel,
-               panel.surface.hasLiveSurface,
-               let ghosttySurface = panel.surface.surface {
-                let size = ghostty_surface_size(ghosttySurface)
-                if size.columns > 0 && size.rows > 0 {
-                    gridSize = ControlPaneGridSize(
-                        columns: Int(size.columns),
-                        rows: Int(size.rows),
-                        cellWidthPx: Int(size.cell_width_px),
-                        cellHeightPx: Int(size.cell_height_px)
-                    )
-                }
-            }
-
-            return ControlPaneSummary(
-                paneID: paneId.id,
-                isFocused: paneId == focusedPaneId,
-                surfaceIDs: surfaceUUIDs,
-                selectedSurfaceID: selectedSurfaceUUID,
-                pixelFrame: pixelFrame,
-                gridSize: gridSize
-            )
-        }
-
-        return ControlPaneListSnapshot(
-            workspaceID: dock.workspaceId,
             windowID: v2ResolveWindowId(tabManager: tabManager),
-            panes: panes,
+            panes: controlPaneSummaries(workspace: ws, snapshot: snapshot) +
+                controlTopologyDocks(workspace: ws, tabManager: tabManager)
+                .flatMap { controlDockPaneSummaries(dock: $0, includePixelFrames: false) },
             containerWidth: snapshot.containerFrame.width,
             containerHeight: snapshot.containerFrame.height
         )
@@ -179,34 +95,20 @@ extension TerminalController: ControlPaneContext {
         guard let tabManager = resolveTabManager(routing: routing) else {
             return .tabManagerUnavailable
         }
-        if let dock = globalDockForRouting(routing) {
+        if let dock = windowDockForRouting(routing, tabManager: tabManager) {
             guard let paneId = dock.bonsplitController.allPaneIds.first(where: { $0.id == paneID }) else {
                 return .paneNotFound(paneID)
             }
-            if let windowId = v2ResolveWindowId(tabManager: tabManager) {
-                _ = AppDelegate.shared?.focusMainWindow(windowId: windowId)
-                setActiveTabManager(tabManager)
+            guard focusAndRevealWindowDock(for: dock, fallback: tabManager) else {
+                return .dockUnavailable(message: dockFocusUnavailableMessage())
             }
-            revealDockForFocus(tabManager: tabManager)
-            dock.bonsplitController.focusPane(paneId)
-            return .focused(windowID: v2ResolveWindowId(tabManager: tabManager), workspaceID: dock.workspaceId, paneID: paneId.id)
+            dock.focusPaneFromDockInteraction(paneId, window: nil)
+            return .focused(windowID: dockResultWindowId(for: dock, tabManager: tabManager), workspaceID: dock.workspaceId, paneID: paneId.id)
         }
         guard let ws = resolveWorkspace(routing: routing, tabManager: tabManager) else {
             return .workspaceNotFound
         }
-        guard let paneId = ws.bonsplitController.allPaneIds.first(where: { $0.id == paneID }) else {
-            return .paneNotFound(paneID)
-        }
-        if let windowId = v2ResolveWindowId(tabManager: tabManager) {
-            _ = AppDelegate.shared?.focusMainWindow(windowId: windowId)
-            setActiveTabManager(tabManager)
-        }
-        if tabManager.selectedTabId != ws.id {
-            tabManager.selectWorkspace(ws)
-        }
-        ws.bonsplitController.focusPane(paneId)
-        let windowId = v2ResolveWindowId(tabManager: tabManager)
-        return .focused(windowID: windowId, workspaceID: ws.id, paneID: paneId.id)
+        return controlPaneFocus(workspace: ws, paneID: paneID, tabManager: tabManager)
     }
 
     // MARK: - surfaces
@@ -218,66 +120,25 @@ extension TerminalController: ControlPaneContext {
         guard let tabManager = resolveTabManager(routing: routing) else {
             return nil
         }
-        if let dock = globalDockForRouting(routing) {
-            let paneId: PaneID? = {
-                if let paneID {
-                    return dock.bonsplitController.allPaneIds.first(where: { $0.id == paneID })
-                }
-                return dock.bonsplitController.focusedPaneId
-            }()
-            guard let paneId else { return nil }
-
-            let selectedTab = dock.bonsplitController.selectedTab(inPane: paneId)
-            let tabs = dock.bonsplitController.tabs(inPane: paneId)
-
-            let surfaces: [ControlPaneSurfaceSummary] = tabs.map { tab in
-                let panel = dock.panel(for: tab.id)
-                return ControlPaneSurfaceSummary(
-                    surfaceID: panel?.id,
-                    title: tab.title,
-                    typeRawValue: panel?.panelType.rawValue,
-                    isSelected: tab.id == selectedTab?.id
-                )
-            }
-
-            return ControlPaneSurfacesSnapshot(
-                workspaceID: dock.workspaceId,
-                paneID: paneId.id,
-                windowID: v2ResolveWindowId(tabManager: tabManager),
-                surfaces: surfaces
+        if let dock = windowDockForRouting(routing, tabManager: tabManager) {
+            return controlDockPaneSurfaces(
+                dock: dock,
+                paneID: paneID,
+                tabManager: tabManager
             )
         }
         guard let ws = resolveWorkspace(routing: routing, tabManager: tabManager) else { return nil }
-
-        let paneId: PaneID? = {
-            if let paneID {
-                return ws.bonsplitController.allPaneIds.first(where: { $0.id == paneID })
-            }
-            return ws.bonsplitController.focusedPaneId
-        }()
-        guard let paneId else { return nil }
-
-        let selectedTab = ws.bonsplitController.selectedTab(inPane: paneId)
-        let tabs = ws.bonsplitController.tabs(inPane: paneId)
-
-        let surfaces: [ControlPaneSurfaceSummary] = tabs.map { tab in
-            let panelId = ws.panelIdFromSurfaceId(tab.id)
-            let panel = panelId.flatMap { ws.panels[$0] }
-            return ControlPaneSurfaceSummary(
-                surfaceID: panelId,
-                title: tab.title,
-                typeRawValue: panel?.panelType.rawValue,
-                isSelected: tab.id == selectedTab?.id
+        if let paneID,
+           let dock = ws._dockSplit,
+           dock.containsPane(paneID) {
+            return controlDockPaneSurfaces(
+                dock: dock,
+                paneID: paneID,
+                tabManager: tabManager
             )
         }
 
-        let windowId = v2ResolveWindowId(tabManager: tabManager)
-        return ControlPaneSurfacesSnapshot(
-            workspaceID: ws.id,
-            paneID: paneId.id,
-            windowID: windowId,
-            surfaces: surfaces
-        )
+        return controlPaneSurfaces(workspace: ws, paneID: paneID, tabManager: tabManager)
     }
 
     // MARK: - create
@@ -302,11 +163,62 @@ extension TerminalController: ControlPaneContext {
         if case .invalid(let raw) = placement {
             return .invalidPlacement(rawValue: raw)
         }
-        if case .dock = placement, !RightSidebarMode.dock.isAvailable() {
-            return .dockUnavailable(message: dockUnavailableMessage())
-        }
         let url = inputs.urlRaw.flatMap { URL(string: $0) }
+        if case .dock = placement, let invalid = validateDockPaneCreateRouting(routing: routing, tabManager: tabManager, panelType: panelType) {
+            return invalid
+        }
+        let hasProfileParam = inputs.profileRaw != nil
+            || inputs.hasInvalidProfileParam
+            || inputs.hasMultipleProfileParams
+        let preferredBrowserProfileID: UUID?
+        if panelType != .browser, hasProfileParam {
+            return .invalidBrowserProfile(
+                selector: inputs.profileRaw ?? "",
+                message: BrowserProfileAutomationError.profileRequiresBrowserPane.description,
+                candidates: []
+            )
+        } else if inputs.hasMultipleProfileParams {
+            return .invalidBrowserProfile(
+                selector: inputs.profileRaw ?? "",
+                message: BrowserProfileAutomationError.multipleProfileSelectors.description,
+                candidates: []
+            )
+        } else if panelType == .browser, inputs.hasInvalidProfileParam {
+            return .invalidBrowserProfile(
+                selector: inputs.profileRaw ?? "",
+                message: BrowserProfileAutomationError.invalidProfileSelector.description,
+                candidates: []
+            )
+        } else if panelType == .browser, let selector = inputs.profileRaw {
+            switch BrowserProfileStore.shared.resolveProfileSelection(selector) {
+            case .matched(let profile):
+                preferredBrowserProfileID = profile.id
+            case .notFound:
+                return .invalidBrowserProfile(
+                    selector: selector,
+                    message: BrowserProfileAutomationError.profileNotFound(selector).description,
+                    candidates: []
+                )
+            case .ambiguous(let profiles):
+                return .invalidBrowserProfile(
+                    selector: selector,
+                    message: BrowserProfileAutomationError.ambiguousProfile(selector, profiles).description,
+                    candidates: profiles.map {
+                        ControlPaneBrowserProfileCandidate(id: $0.id, displayName: $0.displayName)
+                    }
+                )
+            }
+        } else {
+            preferredBrowserProfileID = nil
+        }
         if panelType == .browser, BrowserAvailabilitySettings.isDisabled() {
+            if let selector = inputs.profileRaw {
+                return .invalidBrowserProfile(
+                    selector: selector,
+                    message: BrowserProfileAutomationError.browserDisabled.description,
+                    candidates: []
+                )
+            }
             return browserDisabledCreateResolution(rawURL: inputs.urlRaw, url: url, tabManager: tabManager)
         }
 
@@ -323,18 +235,65 @@ extension TerminalController: ControlPaneContext {
 
         if case .dock = placement {
             return dockPaneCreate(
+                routing: routing,
                 tabManager: tabManager,
                 panelType: panelType,
                 url: url,
                 orientation: orientation,
                 insertFirst: insertFirst,
                 initialDividerPosition: initialDividerPosition.map { CGFloat($0) },
+                preferredProfileID: preferredBrowserProfileID,
                 inputs: inputs
             )
         }
 
         guard let ws = resolveWorkspace(routing: routing, tabManager: tabManager) else {
             return .workspaceNotFound
+        }
+        if panelType == .browser, preferredBrowserProfileID != nil, ws.isRemoteWorkspace {
+            return .invalidBrowserProfile(
+                selector: inputs.profileRaw ?? "",
+                message: BrowserProfileAutomationError.profileUnavailableInRemoteWorkspace.description,
+                candidates: []
+            )
+        }
+        if panelType == .terminal {
+            let remoteTarget: RemoteTmuxControlPaneLocation?
+            if let requestedSurfaceID = inputs.requestedSourceSurfaceID {
+                switch ws.remoteTmuxControlSurfaceTarget(surfaceID: requestedSurfaceID) {
+                case .pane(let location):
+                    remoteTarget = location
+                case .unresolvedMirror:
+                    return .noSourceSurface
+                case .notRemote:
+                    remoteTarget = nil
+                }
+            } else {
+                remoteTarget = routing.paneID.flatMap { ws.remoteTmuxControlPane(paneID: $0) }
+            }
+            if let remoteTarget {
+                let unsupported = mirrorRoutedUnsupportedOptions(
+                    insertFirst: insertFirst,
+                    workingDirectory: inputs.workingDirectory,
+                    initialCommand: inputs.initialCommand,
+                    initialInput: inputs.initialInput,
+                    tmuxStartCommand: inputs.tmuxStartCommand,
+                    startupEnvironment: inputs.startupEnvironment,
+                    initialDividerPosition: initialDividerPosition
+                )
+                guard unsupported.isEmpty else { return .mirrorUnsupportedOptions(unsupported) }
+                let focusIntent = remoteTmuxSplitFocusIntent(requested: inputs.requestedFocus)
+                guard remoteTarget.requestSplit(vertical: orientation == .vertical, focusIntent: focusIntent) else {
+                    return .createFailed
+                }
+                v2MaybeFocusWindow(for: tabManager)
+                v2MaybeSelectWorkspace(tabManager, workspace: ws)
+                return .routedToRemote(
+                    windowID: v2ResolveWindowId(tabManager: tabManager),
+                    workspaceID: ws.id,
+                    typeRawValue: panelType.rawValue
+                )
+            }
         }
         v2MaybeFocusWindow(for: tabManager)
         v2MaybeSelectWorkspace(tabManager, workspace: ws)
@@ -349,6 +308,7 @@ extension TerminalController: ControlPaneContext {
                 insertFirst: insertFirst,
                 workingDirectory: inputs.workingDirectory,
                 initialCommand: inputs.initialCommand,
+                initialInput: inputs.initialInput,
                 tmuxStartCommand: inputs.tmuxStartCommand,
                 startupEnvironment: inputs.startupEnvironment,
                 initialDividerPosition: initialDividerPosition
@@ -358,6 +318,16 @@ extension TerminalController: ControlPaneContext {
             }
         }
 
+        // Terminal splits check the minimum pane size in
+        // `newTerminalSplitOutcome`; other panel types check it here (#15371).
+        if panelType != .terminal, !ws.isRemoteTmuxMirror,
+           ws.splitSpaceVerdict(
+               splittingPanel: sourcePanelId,
+               orientation: orientation,
+               dividerPosition: initialDividerPosition.map { CGFloat($0) }
+           ) == .noSpace {
+            return .noSpace
+        }
         let newPanelId: UUID?
         let focus = v2FocusAllowed(requested: inputs.requestedFocus)
         if panelType == .browser {
@@ -366,8 +336,25 @@ extension TerminalController: ControlPaneContext {
                 orientation: orientation,
                 insertFirst: insertFirst,
                 url: url,
+                preferredProfileID: preferredBrowserProfileID,
                 focus: focus,
                 creationPolicy: .automationPreload,
+                initialDividerPosition: initialDividerPosition.map { CGFloat($0) }
+            )?.id
+        } else if panelType == .simulator {
+            newPanelId = ws.newSimulatorSplit(
+                from: sourcePanelId,
+                orientation: orientation,
+                insertFirst: insertFirst,
+                focus: focus,
+                initialDividerPosition: initialDividerPosition.map { CGFloat($0) }
+            )?.id
+        } else if panelType == .chief {
+            newPanelId = ws.newChiefSplit(
+                from: sourcePanelId,
+                orientation: orientation,
+                insertFirst: insertFirst,
+                focus: focus,
                 initialDividerPosition: initialDividerPosition.map { CGFloat($0) }
             )?.id
         } else {
@@ -378,9 +365,12 @@ extension TerminalController: ControlPaneContext {
                 focus: focus,
                 workingDirectory: inputs.workingDirectory,
                 initialCommand: inputs.initialCommand,
+                initialInput: inputs.initialInput,
                 tmuxStartCommand: inputs.tmuxStartCommand,
                 startupEnvironment: inputs.startupEnvironment,
-                initialDividerPosition: initialDividerPosition.map { CGFloat($0) }
+                initialDividerPosition: initialDividerPosition.map { CGFloat($0) },
+                allowTextBoxFocusDefault: false,
+                inheritStartupWork: false
             ) {
             case .created(let panel):
                 newPanelId = panel.id
@@ -390,6 +380,8 @@ extension TerminalController: ControlPaneContext {
                     workspaceID: ws.id,
                     typeRawValue: panelType.rawValue
                 )
+            case .noSpace:
+                return .noSpace
             case .failed:
                 newPanelId = nil
             }
@@ -397,6 +389,10 @@ extension TerminalController: ControlPaneContext {
 
         guard let newPanelId else {
             return .createFailed
+        }
+        // An explicit divider position wins over equalize-on-create.
+        if initialDividerPosition == nil {
+            ws.equalizeSplitsAfterCreatingSplitIfEnabled(newPanelId: newPanelId)
         }
         let paneUUID = ws.paneId(forPanelId: newPanelId)?.id
         let windowId = v2ResolveWindowId(tabManager: tabManager)
@@ -409,28 +405,7 @@ extension TerminalController: ControlPaneContext {
         )
     }
 
-    /// The byte-faithful twin of `v2PanelType`, mapping a raw token to a
-    /// `PanelType` (used only by the create path; the coordinator passes the raw
-    /// string so Bonsplit/PanelType stay app-side).
-    private func panelType(forRawToken raw: String) -> PanelType? {
-        switch v2NormalizedToken(raw) {
-        case "terminal":
-            return .terminal
-        case "browser":
-            return .browser
-        case "markdown":
-            return .markdown
-        case "filepreview":
-            return .filePreview
-        case "rightsidebartool":
-            return .rightSidebarTool
-        case "agentsession":
-            return .agentSession
-        default:
-            return nil
-        }
-    }
-
+    private func panelType(forRawToken raw: String) -> PanelType? { v2PanelType(rawToken: raw) }
     /// The byte-faithful twin of `v2BrowserDisabledExternalOpenResult`, mapped
     /// onto ``ControlPaneCreateResolution``.
     private func browserDisabledCreateResolution(
@@ -468,6 +443,9 @@ extension TerminalController: ControlPaneContext {
         guard let paneUUID else {
             return .noFocusedPane
         }
+        if let remote = controlRemoteTmuxPaneResize(workspace: ws, tabManager: tabManager, inputs: inputs) {
+            return remote
+        }
         guard ws.bonsplitController.allPaneIds.contains(where: { $0.id == paneUUID }) else {
             return .paneNotFound(paneUUID)
         }
@@ -482,6 +460,14 @@ extension TerminalController: ControlPaneContext {
         guard trace.containsTarget else {
             return .paneNotFoundInTree(paneUUID)
         }
+
+        let localFallbackUnavailable = ControlPaneResizeResolution.localResizeUnavailable(
+            paneID: paneUUID,
+            message: String(
+                localized: "socket.pane.resize.localMetricsUnavailable",
+                defaultValue: "Pane resize metrics are not ready; wait for the pane to finish loading and retry."
+            )
+        )
 
         if let absoluteAxis = inputs.absoluteAxis,
            let targetPixels = inputs.targetPixels,
@@ -502,6 +488,8 @@ extension TerminalController: ControlPaneContext {
                 oldDividerPosition: Double(absoluteResize.oldPosition),
                 newDividerPosition: Double(absoluteResize.newPosition)
             )
+        } else if inputs.absoluteAxis != nil, inputs.targetPixels == nil {
+            return localFallbackUnavailable
         } else if inputs.absoluteAxis != nil || inputs.targetPixels != nil {
             return .noAbsoluteSplitAncestor(paneID: paneUUID, absoluteAxis: inputs.absoluteAxis)
         }
@@ -526,7 +514,10 @@ extension TerminalController: ControlPaneContext {
             return .noAdjacentBorder(paneID: paneUUID, direction: direction.rawValue)
         }
 
-        let delta = CGFloat(inputs.amount) / candidate.axisPixels
+        guard let amount = inputs.amount else {
+            return localFallbackUnavailable
+        }
+        let delta = CGFloat(amount) / candidate.axisPixels
         let requested = candidate.dividerPosition + (direction.dividerDeltaSign * delta)
         let clamped = min(max(requested, 0.1), 0.9)
         guard ws.bonsplitController.setDividerPosition(clamped, forSplit: candidate.splitId, fromExternal: true) else {
@@ -540,7 +531,7 @@ extension TerminalController: ControlPaneContext {
             paneID: paneUUID,
             splitID: candidate.splitId,
             direction: direction.rawValue,
-            amount: inputs.amount,
+            amount: amount,
             oldDividerPosition: Double(candidate.dividerPosition),
             newDividerPosition: Double(clamped)
         )
@@ -554,8 +545,14 @@ extension TerminalController: ControlPaneContext {
         requestedFocus: Bool
     ) -> ControlPaneSwapResolution {
         let focus = v2FocusAllowed(requested: requestedFocus)
+        guard locateRemoteTmuxControlPane(sourcePaneID) == nil else {
+            return .sourcePaneNotFound(sourcePaneID)
+        }
         guard let located = v2LocatePane(sourcePaneID) else {
             return .sourcePaneNotFound(sourcePaneID)
+        }
+        guard located.workspace.remoteTmuxControlPane(paneID: targetPaneID) == nil else {
+            return .targetPaneNotFound(targetPaneID)
         }
         guard let targetPane = located.workspace.bonsplitController.allPaneIds.first(where: {
             $0.id == targetPaneID
@@ -571,18 +568,33 @@ extension TerminalController: ControlPaneContext {
               let targetSurfaceId = workspace.panelIdFromSurfaceId(selectedTargetTab.id) else {
             return .bothPanesNeedSurface
         }
+        for surfaceId in [sourceSurfaceId, targetSurfaceId] {
+            if let message = browserReplTabRefusalMessage(surfaceId) {
+                return .denied(surfaceId, message: message)
+            }
+        }
 
         // Keep pane identities stable during swap when one side has a single surface.
         var sourcePlaceholder: UUID?
         var targetPlaceholder: UUID?
         if workspace.bonsplitController.tabs(inPane: sourcePane).count <= 1 {
-            sourcePlaceholder = workspace.newTerminalSurface(inPane: sourcePane, focus: false)?.id
+            sourcePlaceholder = workspace.newTerminalSurface(
+                inPane: sourcePane,
+                focus: false,
+                allowTextBoxFocusDefault: false,
+                inheritStartupWork: false
+            )?.id
             if sourcePlaceholder == nil {
                 return .sourcePlaceholderFailed
             }
         }
         if workspace.bonsplitController.tabs(inPane: targetPane).count <= 1 {
-            targetPlaceholder = workspace.newTerminalSurface(inPane: targetPane, focus: false)?.id
+            targetPlaceholder = workspace.newTerminalSurface(
+                inPane: targetPane,
+                focus: false,
+                allowTextBoxFocusDefault: false,
+                inheritStartupWork: false
+            )?.id
             if targetPlaceholder == nil {
                 return .targetPlaceholderFailed
             }
@@ -631,6 +643,17 @@ extension TerminalController: ControlPaneContext {
             return .workspaceNotFound
         }
 
+        if let paneID, let remote = sourceWorkspace.remoteTmuxControlPane(paneID: paneID) {
+            return .surfaceNotFound(remote.pane.panel.id)
+        }
+        if let surfaceID {
+            switch sourceWorkspace.remoteTmuxControlSurfaceTarget(surfaceID: surfaceID) {
+            case .pane, .unresolvedMirror:
+                return .surfaceNotFound(surfaceID)
+            case .notRemote:
+                break
+            }
+        }
         let sourcePane: PaneID? = {
             if let paneID {
                 return sourceWorkspace.bonsplitController.allPaneIds.first(where: { $0.id == paneID })
@@ -651,6 +674,9 @@ extension TerminalController: ControlPaneContext {
         }
         guard sourceWorkspace.panels[surfaceId] != nil else {
             return .surfaceNotFound(surfaceId)
+        }
+        if let message = browserReplTabRefusalMessage(surfaceId) {
+            return .denied(surfaceId, message: message)
         }
         let sourceIndex = sourceWorkspace.indexInPane(forPanelId: surfaceId)
         let sourcePaneForRollback = sourceWorkspace.paneId(forPanelId: surfaceId)
@@ -694,6 +720,23 @@ extension TerminalController: ControlPaneContext {
         hasFocusParam: Bool,
         focus: Bool
     ) -> ControlPaneJoinResolution {
+        if let surfaceID, locateRemoteTmuxMirrorContainer(surfaceID) != nil {
+            return .moved(.err(
+                code: "not_found",
+                message: "Surface not found",
+                data: .object(["surface_id": .string(surfaceID.uuidString)])
+            ))
+        }
+        if let sourcePaneID, locateRemoteTmuxControlPane(sourcePaneID) != nil {
+            return .sourceSurfaceUnresolved(sourcePaneID: sourcePaneID)
+        }
+        if locateRemoteTmuxControlPane(targetPaneID) != nil {
+            return .moved(.err(
+                code: "not_found",
+                message: "Pane not found",
+                data: .object(["pane_id": .string(targetPaneID.uuidString)])
+            ))
+        }
         var resolvedSurfaceId = surfaceID
         if resolvedSurfaceId == nil, let sourcePaneID {
             guard let sourceLocated = v2LocatePane(sourcePaneID),
@@ -745,6 +788,9 @@ extension TerminalController: ControlPaneContext {
         }
         guard let ws = resolveWorkspace(routing: routing, tabManager: tabManager) else {
             return .workspaceNotFound
+        }
+        if let paneID = routing.paneID, ws.remoteTmuxControlPane(paneID: paneID) != nil {
+            return .noAlternatePane
         }
         guard let focused = ws.bonsplitController.focusedPaneId else {
             return .noFocusedPane

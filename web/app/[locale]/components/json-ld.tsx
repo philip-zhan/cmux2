@@ -1,4 +1,6 @@
-const BASE = "https://cmux.com";
+import { ORGANIZATION_ID, SITE_URL } from "../../lib/site-identity";
+
+const BASE = SITE_URL;
 
 /** Build an absolute cmux.com URL for a locale + path, matching i18n/seo.ts. */
 export function localizedUrl(locale: string, path: string) {
@@ -49,23 +51,45 @@ export function faqPage(qas: { question: string; answer: string }[]) {
   };
 }
 
-/** Build a schema.org Article for a blog post. Author defaults to cmux. */
+/** Build a schema.org Article for a blog post. */
 export function articleSchema(opts: {
   locale: string;
   path: string;
   headline: string;
   description: string;
   datePublished: string;
+  dateModified?: string;
+  authorType?: "Organization" | "Person";
   authorName?: string;
+  authorUrl?: string;
+  authorImage?: string;
 }) {
   return {
     "@context": "https://schema.org",
     "@type": "Article",
     headline: opts.headline,
     description: opts.description,
+    image: localizedUrl(opts.locale, "/opengraph-image"),
     datePublished: opts.datePublished,
-    author: { "@type": "Organization", name: opts.authorName ?? "cmux" },
-    publisher: { "@type": "Organization", name: "cmux", url: BASE },
+    ...(opts.dateModified ? { dateModified: opts.dateModified } : {}),
+    author: {
+      "@type": opts.authorType ?? "Organization",
+      name: opts.authorName ?? "cmux",
+      ...(opts.authorUrl ? { url: opts.authorUrl } : {}),
+      ...(opts.authorImage
+        ? {
+            image: opts.authorImage.startsWith("http")
+              ? opts.authorImage
+              : `${BASE}${opts.authorImage}`,
+          }
+        : {}),
+    },
+    publisher: {
+      "@type": "Organization",
+      "@id": ORGANIZATION_ID,
+      name: "cmux",
+      url: BASE,
+    },
     mainEntityOfPage: localizedUrl(opts.locale, opts.path),
   };
 }

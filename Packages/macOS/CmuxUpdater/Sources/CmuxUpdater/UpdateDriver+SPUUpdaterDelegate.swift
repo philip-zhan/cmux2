@@ -17,12 +17,28 @@ extension UpdateDriver: @preconcurrency SPUUpdaterDelegate {
 #endif
         // The feed URL is baked into Info.plist at build time:
         // - Stable releases use the stable appcast URL
-        // - cmux NIGHTLY has the nightly appcast URL injected by CI
-        let infoFeedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
-        let resolved = UpdateFeedResolver().resolve(infoFeedURL: infoFeedURL)
-        log.append("update channel: \(resolved.isNightly ? "nightly" : "stable")")
-        recordFeedURLString(resolved.url, usedFallback: resolved.usedFallback)
-        return resolved.url
+        // - cmux NIGHTLY and cmux RC have their channel appcast URL injected by CI
+        let resolved = UpdateFeedResolver().resolve(infoFeedURL: infoFeedURLProvider())
+        log.append("update channel: \(resolved.channel.rawValue)")
+        let url = editionFeedURL(resolved)
+        if url != resolved.url { log.append("edition: cmux NEXT chosen; reading its \(resolved.channel.rawValue) feed") }
+        recordFeedURLString(url, usedFallback: resolved.usedFallback && url == resolved.url)
+        return url
+    }
+
+    /// Classic chosen over cmux NEXT (``EditionPreference``): only a classic item is offered.
+    func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
+        let items = appcast.items
+        let comparator = SUStandardVersionComparator.default
+        let pick = classicPick(items.map(\.displayVersionString)) { a, b in
+            comparator.compareVersion(items[a].versionString, toVersion: items[b].versionString) == .orderedDescending
+        }
+        guard let pick else { return nil }
+        guard let index = pick else {
+            log.append("edition: classic chosen; the feed lists no classic build, so nothing is offered")
+            return SUAppcastItem.empty()
+        }
+        return items[index]
     }
 
     func updater(_ updater: SPUUpdater, willScheduleUpdateCheckAfterDelay delay: TimeInterval) {
@@ -58,6 +74,26 @@ extension UpdateDriver: @preconcurrency SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
+        handleDidFindValidUpdate(item)
+    }
+
+    /// Records a background-detected available update — unless this is a DEV/staging build, in
+    /// which case any detected update is cleared so the public appcast's pill never appears.
+    ///
+    /// Extracted from the ``SPUUpdaterDelegate`` callback (which carries an `SPUUpdater` that is
+    /// awkward to construct) so the dev/staging gate is unit-testable directly from an
+    /// ``UpdateStateModel`` and an `SUAppcastItem`.
+    func handleDidFindValidUpdate(_ item: SUAppcastItem) {
+        if !EditionPreference.isClassic(displayVersion: item.displayVersionString) { nextUpdateFoundThisCycle = true }
+        if isDevLikeBundle {
+            // DEV/staging builds are not on the public release train. ``UpdateController`` already
+            // gates every known path (automatic checks, the launch probe, and manual
+            // checks), so this is the last-line defense: if any update is ever found for one of
+            // these builds, clear it rather than surfacing the pill (#6292).
+            model.clearDetectedUpdate()
+            log.append("ignoring update for dev/staging build: \(item.displayVersionString)")
+            return
+        }
         model.recordDetectedUpdate(item)
         let version = item.displayVersionString
         let fileURL = item.fileURL?.absoluteString ?? ""
@@ -69,7 +105,14 @@ extension UpdateDriver: @preconcurrency SPUUpdaterDelegate {
     }
 
     func updaterDidNotFindUpdate(_ updater: SPUUpdater, error: any Error) {
-        model.dismissDetectedAvailableUpdate()
+        handleDidNotFindUpdate(error)
+    }
+
+    /// Handles Sparkle's no-update delegate result without requiring a live `SPUUpdater` in tests.
+    func handleDidNotFindUpdate(_ error: any Error) {
+        // Delegate callbacks also arrive for automatic/informational probes. They may clear the
+        // passive detection cache, but must never answer or erase a foreground Sparkle prompt.
+        model.clearDetectedUpdate()
         let nsError = error as NSError
         let reasonValue = (nsError.userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber)?.intValue
         let reason = reasonValue.map { SPUNoUpdateFoundReason(rawValue: OSStatus($0)) } ?? nil
@@ -82,6 +125,23 @@ extension UpdateDriver: @preconcurrency SPUUpdaterDelegate {
         } else {
             log.append("no update found (reason=\(reasonText), userInitiated=\(userInitiated), latest=\(latestVersion))")
         }
+    }
+
+    func updater(_ updater: SPUUpdater,
+                 didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
+                 error: (any Error)?) {
+        handleDidFinishUpdateCycle(updateCheck, error: error)
+    }
+
+    /// Forwards Sparkle's authoritative session-finished signal to the lifecycle owner.
+    /// Extracted so the replacement-check race is testable without constructing `SPUUpdater`.
+    func handleDidFinishUpdateCycle(_ updateCheck: SPUUpdateCheck, error: (any Error)?) {
+        let errorText = error.map(formatErrorForLog) ?? "none"
+        log.append("update cycle finished (check=\(updateCheck.rawValue), error=\(errorText))")
+        // Sparkle ends a check that found nothing with SUNoUpdateError (1001); any other error is a failed check.
+        let nsError = error.map { $0 as NSError }
+        settleEditionChoice(checkFailed: nsError.map { !($0.domain == SUSparkleErrorDomain && $0.code == 1001) } ?? false)
+        eventDelegate?.updateDriverDidFinishCycle(updateCheck, error: error.map { $0 as NSError })
     }
 
     func updater(_ updater: SPUUpdater, userDidMake _: SPUUserUpdateChoice, forUpdate _: SUAppcastItem, state _: SPUUserUpdateState) {
@@ -105,9 +165,10 @@ private func describeNoUpdateFoundReason(_ reason: SPUNoUpdateFoundReason) -> St
         return "systemIsTooOld"
     case .systemIsTooNew:
         return "systemIsTooNew"
+    case .hardwareDoesNotSupportARM64:
+        return "hardwareDoesNotSupportARM64"
     @unknown default:
-        // Newer Sparkle adds cases like `.hardwareDoesNotSupportARM64`; handled here so the
-        // code compiles against the app's pinned (older) Sparkle and newer SwiftPM resolutions.
+        // Preserve forward compatibility when a future Sparkle release adds another reason.
         return "unknown"
     }
 }

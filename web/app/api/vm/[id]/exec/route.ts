@@ -1,14 +1,24 @@
 import {
   jsonResponse,
-  notFoundVm,
+  resolveVmRouteAccountScope,
   vmErrorResponse,
   withAuthedVmApiRoute,
 } from "../../../../../services/vms/routeHelpers";
 import { setSpanAttributes } from "../../../../../services/telemetry";
-import { isVmNotFoundError } from "../../../../../services/vms/errors";
-import { execVm, runVmWorkflow } from "../../../../../services/vms/workflows";
+import { runVmRoute } from "../../../../../services/vms/routeWorkflow";
+import { execAnswerBudgetMs, execVm } from "../../../../../services/vms/workflows";
+import { vmModelPlaneRevoker } from "../../../../../services/vms/modelPlaneGateway";
+import {
+  FREESTYLE_MAX_COMMAND_BYTES,
+  freestyleExecCommand,
+} from "../../../../../services/vms/drivers/freestyle";
 
-export const dynamic = "force-dynamic";
+
+// Exec accepts client timeouts up to 15 minutes (MAX_EXEC_TIMEOUT_MS below).
+// The function budget must outlive that ceiling or the platform kills the
+// invocation mid-command; 960s = the 900s command ceiling plus attach and
+// auth overhead.
+export const maxDuration = 960;
 
 export async function POST(
   request: Request,
@@ -19,7 +29,7 @@ export async function POST(
     "/api/vm/[id]/exec",
     { "cmux.vm.operation": "exec" },
     "/api/vm/[id]/exec POST failed",
-    async ({ user, span }) => {
+    async ({ user, span, routeStartedAtMs }) => {
       let rawBody: unknown;
       try {
         rawBody = await request.json();
@@ -50,6 +60,24 @@ export async function POST(
           details: { field: "command" },
         });
       }
+      const commandBytes = Buffer.byteLength(command, "utf8");
+      // Freestyle's limit applies to the command it receives: public exec
+      // wraps the caller's command in a home-normalizing shell and quotes it,
+      // and every single quote grows to four bytes. Measure that wire form so
+      // an oversized command answers 413 here instead of reaching the
+      // provider's BAD_REQUEST, which surfaces as a retryable 502.
+      const providerCommandBytes = Buffer.byteLength(freestyleExecCommand(command), "utf8");
+      if (providerCommandBytes > FREESTYLE_MAX_COMMAND_BYTES) {
+        return vmErrorResponse({
+          error: "vm_command_too_large",
+          status: 413,
+          message: `Cloud VM commands must be 64 KiB or smaller once quoted for the machine. This command is ${providerCommandBytes} bytes quoted (${commandBytes} bytes as sent).`,
+          action: "Split the command into smaller requests or upload a script and execute the script path.",
+          phase: "exec",
+          retryable: false,
+          details: { commandBytes, providerCommandBytes, maxCommandBytes: FREESTYLE_MAX_COMMAND_BYTES },
+        });
+      }
       // Clamp the timeout so a client can't tie up provider quota on a runaway exec. Upper
       // bound matches the provider defaults (15 min on Freestyle); negative / non-number
       // values fall back to 30s.
@@ -60,24 +88,32 @@ export async function POST(
         : 30_000;
 
       const { id } = await params;
+      const account = resolveVmRouteAccountScope(user, request);
+      if (!account.ok) return account.response;
       setSpanAttributes(span, {
         "cmux.vm.id": id,
-        "cmux.command_length": command.length,
+        "cmux.command_length": commandBytes,
         "cmux.timeout_ms": timeoutMs,
       });
-      try {
-        const result = await runVmWorkflow(execVm({
-          userId: user.id,
-          providerVmId: id,
-          command,
-          timeoutMs,
-        }));
-        setSpanAttributes(span, { "cmux.exec.exit_code": result.exitCode });
-        return jsonResponse(result);
-      } catch (err) {
-        if (isVmNotFoundError(err)) return notFoundVm(id);
-        throw err;
-      }
+      const run = await runVmRoute(execVm({
+        userId: user.id,
+        billingTeamId: account.entitlements.billingTeamId,
+        maxActiveVms: account.entitlements.maxActiveVms,
+        entitlementOverride: account.entitlements.entitlementOverride,
+        callerPlanId: account.entitlements.planId,
+        teamIds: user.teamIds,
+        providerVmId: id,
+        command,
+        timeoutMs,
+        // Measured from the request's start: the client's budget is its
+        // timeout plus 5 s from when it sent the request.
+        answerWithinMs: execAnswerBudgetMs(timeoutMs, performance.now() - routeStartedAtMs),
+        modelPlane: vmModelPlaneRevoker(),
+      }), { request });
+      if (!run.ok) return run.response;
+      const result = run.value;
+      setSpanAttributes(span, { "cmux.exec.exit_code": result.exitCode });
+      return jsonResponse(result);
     },
   );
 }

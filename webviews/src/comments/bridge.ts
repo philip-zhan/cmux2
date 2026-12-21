@@ -31,7 +31,7 @@ export function diffCommentsBridgeAvailable(): boolean {
   return diffCommentsHandler() != null;
 }
 
-async function callDiffComments<T>(method: string, params: Record<string, unknown>): Promise<T> {
+export async function callDiffComments<T>(method: string, params: Record<string, unknown>): Promise<T> {
   const handler = diffCommentsHandler();
   if (handler == null) {
     throw new DiffCommentsBridgeError("Diff comments bridge is unavailable.");
@@ -68,4 +68,9 @@ export async function saveComment(
 
 export async function deleteComment(repoRoot: string, id: string): Promise<void> {
   await callDiffComments<unknown>("comments.delete", { repoRoot, id });
+}
+
+/** Opens a repository-relative diff path in the user's preferred editor. */
+export async function openFileInEditor(repoRoot: string, path: string): Promise<void> {
+  await callDiffComments<unknown>("files.openInEditor", { repoRoot, path });
 }
