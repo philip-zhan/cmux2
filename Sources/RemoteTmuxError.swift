@@ -12,11 +12,28 @@ enum RemoteTmuxError: Error, Sendable, Equatable {
     /// The remote host is not reachable / the SSH master could not be opened.
     case unreachable(String)
 
+    /// cmux could not create the local window requested for a dedicated mirror.
+    case windowCreationFailed
+
     /// The remote tmux is older than ``RemoteTmuxVersion/minimumSupported``, so the
     /// control-mode mirror would attach into a broken/degraded state (no live pane
     /// subscriptions, or no `%begin`/`%end` framing). Carries the detected version
     /// string for the message.
     case unsupportedTmux(detected: String)
+
+    /// The remote host has no tmux binary anywhere cmux's resolver probes.
+    case tmuxNotFound(destination: String)
+
+    /// The host's tmux refused its own socket path as too long (`error connecting to … (File
+    /// name too long)`), which a long socket name under a long socket directory can reach. A
+    /// case of its own so the message is cmux's wording: tmux's line carries the remote socket
+    /// path, which does not belong in a socket reply or CLI output. Carries the destination.
+    case socketPathTooLong(destination: String)
+
+    /// The connection is waiting for credentials cmux cannot supply. Distinct from
+    /// ``unreachable`` on purpose: the host answered, and telling the user to check the network
+    /// sends them to the wrong place. Carries the destination for the message.
+    case authenticationRequired(String)
 }
 
 extension RemoteTmuxError {
@@ -32,7 +49,8 @@ extension RemoteTmuxError {
     /// so a noisy or hostile remote can't inject control bytes or unbounded output into
     /// our error bodies. Only the rendered `message` is sanitized — the stored
     /// associated `stderr`/`detail` are left untouched for the stderr-classification
-    /// paths that pattern-match them (`indicatesNoServer`, `indicatesAuthRequired`).
+    /// paths that pattern-match them (`indicatesNoServer`, `indicatesAuthRequired`,
+    /// `indicatesProxyCommandTransportClosed`).
     var message: String {
         switch self {
         case let .commandFailed(exitCode, stderr):
@@ -61,6 +79,11 @@ extension RemoteTmuxError {
                 defaultValue: "host unreachable: %@"
             )
             return String(format: format, Self.sanitizedDetail(detail))
+        case .windowCreationFailed:
+            return String(
+                localized: "remoteTmux.error.windowCreationFailed",
+                defaultValue: "cmux could not create a new window"
+            )
         case let .unsupportedTmux(detected):
             let format = String(
                 localized: "remoteTmux.error.unsupportedVersion",
@@ -69,6 +92,28 @@ extension RemoteTmuxError {
             return String(
                 format: format,
                 Self.sanitizedDetail(detected),
+                RemoteTmuxVersion.minimumSupported.displayString
+            )
+        case let .authenticationRequired(detail):
+            let format = String(
+                localized: "remoteTmux.error.authenticationRequired",
+                defaultValue: "%@ asked for credentials and cmux has nowhere to type them. Log in to the host, then try again."
+            )
+            return String(format: format, Self.sanitizedDetail(detail))
+        case let .socketPathTooLong(destination):
+            let format = String(
+                localized: "remoteTmux.error.socketPathTooLong",
+                defaultValue: "The tmux socket path on %@ is too long for the host to open. To mirror that server, make its socket available at a shorter path on the host. A different --socket-name or socket directory selects a different server."
+            )
+            return String(format: format, Self.sanitizedDetail(destination))
+        case let .tmuxNotFound(destination):
+            let format = String(
+                localized: "remoteTmux.error.tmuxNotFound",
+                defaultValue: "tmux was not found on %@. cmux ssh-tmux mirrors a remote tmux server (tmux %@ or newer required).\nInstall it on the host: brew install tmux (macOS), apt install tmux (Debian/Ubuntu), dnf install tmux (Fedora)."
+            )
+            return String(
+                format: format,
+                Self.sanitizedDetail(destination),
                 RemoteTmuxVersion.minimumSupported.displayString
             )
         }

@@ -22,13 +22,21 @@ import Speech
 /// callback mutate the store on the main actor. Speech / AVFoundation deliver
 /// their recognition callbacks on an arbitrary queue, so the result handler hops
 /// back to the main actor before touching any state, and captures `self` weakly
-/// to avoid a retain cycle through the recognition task.
+/// to avoid a retain cycle through the recognition task. The blocking audio
+/// session/engine activation and teardown are delegated to
+/// ``ComposerDictationAudioEngine`` (its own serial queue), so this main-actor
+/// controller never blocks on the audio hardware (issue #6284); a monotonic
+/// ``startToken`` lets a late engine-ready callback detect a superseded start.
 @MainActor
 @Observable
 public final class ComposerDictationController {
     /// The current point in the dictation state machine. Drives the mic button's
     /// enabled/listening presentation.
     public private(set) var state: ComposerDictationState = .idle
+
+    /// Synchronous, main-actor lifecycle observer used by the app diagnostic
+    /// bridge. Events carry fixed vocabulary only and never recognized text.
+    private let onDiagnosticEvent: @MainActor (ComposerDictationDiagnosticEvent) -> Void
 
     /// The recognizer for the user's locale. `nil` when the locale is
     /// unsupported, which is surfaced as ``ComposerDictationState/unavailable``.
@@ -37,10 +45,11 @@ public final class ComposerDictationController {
     /// Pure merger that combines the captured base text with speech partials.
     private let textMerger: ComposerDictationTextMerger
 
-    /// The audio engine capturing microphone buffers. Built lazily on first
-    /// start and reused; its input-node tap is installed on start and removed on
-    /// every teardown.
-    private let audioEngine = AVAudioEngine()
+    /// Owns the `AVAudioEngine` + shared `AVAudioSession` lifecycle on its own
+    /// serial queue so the synchronous `setActive`/`engine.start`/`engine.stop`
+    /// hardware calls (each ~100-300ms) never block this `@MainActor` controller
+    /// and freeze the mic button animation (issue #6284).
+    private let audioEngine = ComposerDictationAudioEngine()
 
     /// The in-flight recognition request, fed audio buffers from the engine tap.
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -52,16 +61,27 @@ public final class ComposerDictationController {
     /// so partials append rather than overwrite.
     private var baseText: String = ""
 
-    /// Whether THIS controller activated the shared `AVAudioSession` (`setActive`
-    /// in `beginRecognition()`). Gates teardown so a send/blur/cancel with no
-    /// dictation in flight never pokes the audio system. See ``stopEngineAndSession()``.
-    private var didActivateSession = false
+    /// Monotonic token identifying the current start attempt. The engine activates
+    /// off-main (see ``audioEngine``), so its "ready" callback lands ~100-300ms
+    /// after the tap; in that window a second tap, send, or navigation can abandon
+    /// the start. Every new start AND every teardown bumps this token, so a late
+    /// engine-ready callback detects it was superseded
+    /// (``ComposerDictationState/startDisposition(callbackToken:currentToken:)``)
+    /// and discards its result. (Replaces the old `didActivateSession` gate, now
+    /// internal to ``ComposerDictationAudioEngine``.)
+    private var startToken = 0
 
     /// The callback that writes merged text back into the composer. Held while
     /// listening AND through a graceful stop (so the final result can refine the
     /// committed text); cleared on cleanup so a late callback cannot mutate the
     /// store after the user left.
     private var onText: ((String) -> Void)?
+
+    /// Suppresses high-rate partial-result logging after the first non-empty
+    /// transcript in a session. That first boundary is sufficient to distinguish
+    /// "the mic started" from "recognition produced text" without retaining the
+    /// text or filling the bounded diagnostic ring with every partial result.
+    private var receivedResultInCurrentSession = false
 
     /// Pending watchdog that force-finishes a graceful stop if the recognition
     /// task never delivers a final result. Cancelled when the final result (or an
@@ -73,12 +93,17 @@ public final class ComposerDictationController {
     /// `.stopping` if no final result ever arrives.
     private static let finalizeTimeoutSeconds: Double = 2.5
     /// Creates a dictation controller for the current speech-recognition locale.
-    public init(textMerger: ComposerDictationTextMerger = ComposerDictationTextMerger()) {
+    public init(
+        textMerger: ComposerDictationTextMerger = ComposerDictationTextMerger(),
+        onDiagnosticEvent: @escaping @MainActor (ComposerDictationDiagnosticEvent) -> Void = { _ in }
+    ) {
         self.textMerger = textMerger
+        self.onDiagnosticEvent = onDiagnosticEvent
         self.recognizer = SFSpeechRecognizer()
         // A nil recognizer (unsupported locale) is terminal: the mic is disabled.
         if recognizer == nil {
             state = .unavailable
+            onDiagnosticEvent(.unavailable(.unsupportedLocale))
         }
     }
 
@@ -89,12 +114,12 @@ public final class ComposerDictationController {
     public var isAvailable: Bool { state != .unavailable }
 
     /// Whether dictation currently owns the composer text, so the field must be
-    /// locked (non-editable) until dictation settles to idle. True while
-    /// `.listening` (partials streaming in) and `.stopping` (final result
-    /// pending); see ``ComposerDictationState/locksComposerField``. The view binds
-    /// the field's `.disabled(...)` to this so a user edit made mid-dictation can
-    /// never be clobbered by a later partial/final callback. The mic toggle and
-    /// send remain usable while locked.
+    /// locked (non-editable) until dictation settles to idle. True from
+    /// `.requestingPermission` (the engine spins up off-main; locking here closes
+    /// the async edit-loss window) through `.listening` and `.stopping`; see
+    /// ``ComposerDictationState/locksComposerField``. The view binds the field's
+    /// `.disabled(...)` to this so a mid-dictation edit can never be clobbered by a
+    /// later partial/final callback. The mic toggle and send remain usable.
     public var locksComposerField: Bool { state.locksComposerField }
 
     /// Toggle dictation: start if idle, stop if already listening, or cancel a
@@ -121,14 +146,15 @@ public final class ComposerDictationController {
         }
     }
 
-    /// Abort a start whose authorization has not resolved yet. Drops the captured
-    /// callback and returns to idle without touching the engine (none is running),
-    /// so the in-flight permission callback sees a non-`requestingPermission` state
-    /// and refuses to start. Safe to call only from `requestingPermission`.
+    /// Abort a start that is still settling and return to idle. Safe to call only
+    /// from `requestingPermission`, which now covers both authorization resolving
+    /// (no engine yet) and the engine spinning up off-main. ``teardown()`` handles
+    /// both: it bumps the start token (discarding a late engine-ready callback) and
+    /// enqueues an engine stop (a no-op if nothing activated, a real teardown
+    /// otherwise). The permission callback guards on `requestingPermission`, so
+    /// once this lands in idle it refuses to start.
     private func cancelPendingStart() {
-        onText = nil
-        baseText = ""
-        state = .idle
+        cancel()
     }
 
     /// Begin dictation: resolve authorization, then start the engine and stream
@@ -136,8 +162,11 @@ public final class ComposerDictationController {
     /// allows a start (idle and available).
     func start(existingText: String, onText: @escaping (String) -> Void) {
         guard state.canStart else { return }
+        onDiagnosticEvent(.startRequested)
+        receivedResultInCurrentSession = false
         guard recognizer != nil else {
             state = .unavailable
+            onDiagnosticEvent(.unavailable(.unsupportedLocale))
             return
         }
         baseText = existingText
@@ -161,6 +190,7 @@ public final class ComposerDictationController {
         case .denied:
             self.onText = nil
             state = .unavailable
+            onDiagnosticEvent(.unavailable(.permissionDenied))
             return
         case .undetermined:
             // First-ever request: fall through to the async prompt below.
@@ -186,6 +216,7 @@ public final class ComposerDictationController {
                     // mic. The captured callback is dropped.
                     self.onText = nil
                     self.state = .unavailable
+                    self.onDiagnosticEvent(.unavailable(.permissionDenied))
                     return
                 }
                 self.beginRecognition()
@@ -215,18 +246,21 @@ public final class ComposerDictationController {
             cancel()
             return
         }
+        onDiagnosticEvent(.stopRequested)
         state = .stopping
         // Flush buffered audio so a late FINAL result can include the tail, then
-        // stop capturing. The task and `onText` stay alive to receive that result.
+        // stop capturing OFF the main actor: `engine.stop()` + `setActive(false)`
+        // block ~100-300ms and froze the button animation when run inline (issue
+        // #6284). The task and `onText` stay alive for the final result.
         request?.endAudio()
-        stopEngineAndSession()
+        audioEngine.stop()
         // Watchdog: if no final result (or error) lands, force cleanup so the
         // controller returns to idle instead of hanging in `.stopping`.
         finalizeTimeout?.cancel()
         finalizeTimeout = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(Self.finalizeTimeoutSeconds * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.finishGraceful()
+            self?.finishGraceful(timedOut: true)
         }
     }
 
@@ -236,12 +270,16 @@ public final class ComposerDictationController {
     /// (`onDisappear`, terminal switch) where losing the unrecognized tail is
     /// acceptable. Idempotent and safe to call from any state.
     public func cancel() {
+        let wasActive = state == .requestingPermission || state == .listening || state == .stopping
         if state == .listening || state == .stopping { state = .stopping }
         teardown()
         // Preserve a terminal `unavailable`; otherwise return to idle. A cancel
         // from an already-idle state is a harmless no-op (teardown is nil-checks).
         if state != .unavailable {
             state = .idle
+        }
+        if wasActive {
+            onDiagnosticEvent(.cancelled)
         }
     }
 
@@ -318,12 +356,18 @@ public final class ComposerDictationController {
 
     // MARK: - Recognition
 
-    /// Configure the audio session, install the engine tap, and start the
-    /// recognition task. On any setup failure this tears down and lands in
-    /// `unavailable` so the mic does not appear hot after a failed start.
+    /// Begin dictation by handing the audio session + engine activation to the
+    /// off-main ``ComposerDictationAudioEngine``, then create the recognition task
+    /// when it reports ready — the blocking `setActive`/`engine.start` run on the
+    /// owner's serial queue, NOT here, so the mic button never hitches (issue
+    /// #6284). The state stays `.requestingPermission` until ``handleEngineReady``.
     private func beginRecognition() {
-        guard let recognizer, recognizer.isAvailable else {
-            failStart()
+        guard let recognizer else {
+            failStart(reason: .unsupportedLocale)
+            return
+        }
+        guard recognizer.isAvailable else {
+            failStart(reason: .recognizerUnavailable)
             return
         }
 
@@ -336,53 +380,57 @@ public final class ComposerDictationController {
         }
         self.request = request
 
-        do {
-            let session = AVAudioSession.sharedInstance()
-            // Record-only category for speech-to-text. `.duckOthers` is NOT valid
-            // for `.record`, and `.notifyOthersOnDeactivation` is only valid on
-            // deactivation, so both are omitted here; passing them throws on OSes
-            // that enforce the documented restrictions.
-            try session.setCategory(.record, mode: .measurement)
-            try session.setActive(true)
-            // Set before later setup so a failure still deactivates on failStart.
-            didActivateSession = true
-        } catch {
-            failStart()
-            return
+        // Stamp this start attempt: the off-main activation calls back ~100-300ms
+        // later, by when a second tap, send, or navigation may have superseded it.
+        // Each supersede bumps the token, so a stale callback is discarded.
+        startToken &+= 1
+        let token = startToken
+
+        // Hand the blocking audio-hardware work to the owner's serial queue; the
+        // state stays `.requestingPermission` until it reports ready, then
+        // `handleEngineReady` creates the recognition task on the main actor (so
+        // the non-Sendable request/recognizer never leave it).
+        audioEngine.start(tapBlock: makeTapBlock(request: request)) { [weak self] started in
+            // Hop to the main actor before touching actor-isolated state.
+            Task { @MainActor in self?.handleEngineReady(started, token: token) }
         }
-
-        let inputNode = audioEngine.inputNode
-        let format = inputNode.outputFormat(forBus: 0)
-        // Validate the input format; an invalid one makes `installTap` raise an
-        // uncatchable Obj-C exception.
-        guard format.channelCount > 0, format.sampleRate > 0 else {
-            failStart()
-            return
-        }
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeTapBlock(request: request))
-
-        audioEngine.prepare()
-        do {
-            try audioEngine.start()
-        } catch {
-            failStart()
-            return
-        }
-
-        task = recognizer.recognitionTask(with: request, resultHandler: makeRecognitionResultHandler())
-
-        state = .listening
     }
 
-    /// Build the audio-tap block. `nonisolated` so the returned closure is NOT
-    /// main-actor-isolated: `installTap` invokes it on the realtime audio render
-    /// thread, where a main-actor closure traps in `swift_task_isCurrentExecutor`.
-    /// `append` is thread-safe on the request; no main-actor state is touched.
-    private nonisolated static func makeTapBlock(
+    /// Apply the off-main engine owner's start result on the main actor. Discards
+    /// the result when a newer start / cancel / teardown superseded this attempt
+    /// (that path already enqueued the engine teardown, serialized before any later
+    /// start, so a second stop here could instead tear down that later start);
+    /// otherwise creates the recognition task and moves to `.listening` (or
+    /// `.unavailable` if the engine failed to start).
+    private func handleEngineReady(_ started: Bool, token: Int) {
+        guard state.startDisposition(
+            callbackToken: token, currentToken: startToken
+        ) == .apply else { return }
+        guard started else {
+            failStart(reason: .audioEngineStartFailed)
+            return
+        }
+        guard let recognizer, let request else {
+            failStart(reason: .recognizerUnavailable)
+            return
+        }
+        task = recognizer.recognitionTask(with: request, resultHandler: makeRecognitionResultHandler())
+        state = .listening
+        onDiagnosticEvent(.started)
+    }
+
+    /// Build the audio-tap block handed to the off-main ``audioEngine`` owner.
+    /// `@Sendable` + `nonisolated` so it crosses into the owner's queue and runs
+    /// off-main (a main-actor closure would trap in `swift_task_isCurrentExecutor`
+    /// on the realtime render thread). The request is captured `nonisolated(unsafe)`
+    /// (justified inline) because it is not `Sendable`. `nonisolated` (uses no `self`).
+    private nonisolated func makeTapBlock(
         request: SFSpeechAudioBufferRecognitionRequest
-    ) -> (AVAudioPCMBuffer, AVAudioTime) -> Void {
-        return { [weak request] buffer, _ in
-            request?.append(buffer)
+    ) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
+        // `nonisolated(unsafe)`-safe: `append(_:)` is thread-safe, weak, never outlives the request.
+        nonisolated(unsafe) weak var weakRequest: SFSpeechAudioBufferRecognitionRequest? = request
+        return { buffer, _ in
+            weakRequest?.append(buffer)
         }
     }
 
@@ -411,6 +459,10 @@ public final class ComposerDictationController {
                 // already committed. The latest non-empty partial is already in the
                 // field, so an empty final/partial must be ignored, not applied.
                 if let transcript, !transcript.isEmpty {
+                    if !self.receivedResultInCurrentSession {
+                        self.receivedResultInCurrentSession = true
+                        self.onDiagnosticEvent(.firstResultReceived)
+                    }
                     self.onText?(self.textMerger.merged(
                         base: self.baseText,
                         transcript: transcript
@@ -421,11 +473,13 @@ public final class ComposerDictationController {
                 // stop is already in flight (`.stopping`), this is the awaited
                 // final result: apply it (done above) and finish cleanup. While
                 // still listening, the stream ended on its own; cancel to idle.
-                if isFinal || failed {
+                if failed {
+                    self.failRecognition()
+                } else if isFinal {
                     if self.state == .stopping {
                         self.finishGraceful()
                     } else {
-                        self.cancel()
+                        self.finishNaturalRecognition()
                     }
                 }
             }
@@ -435,9 +489,27 @@ public final class ComposerDictationController {
     /// Tear down after a setup failure and disable the mic. Distinct from a clean
     /// stop because a failed start indicates the recognizer cannot be used right
     /// now (no input route, session error, recognizer offline).
-    private func failStart() {
+    private func failStart(reason: ComposerDictationUnavailabilityReason) {
         teardown()
         state = .unavailable
+        onDiagnosticEvent(.unavailable(reason))
+    }
+
+    /// Settle an established stream that failed after the microphone started.
+    /// This remains retryable (`idle`), unlike a start-time unavailable state.
+    private func failRecognition() {
+        guard state == .listening || state == .stopping else { return }
+        onDiagnosticEvent(.recognitionFailed)
+        teardown()
+        state = .idle
+    }
+
+    /// Settle a recognizer that finalized on its own while still listening.
+    private func finishNaturalRecognition() {
+        guard state == .listening else { return }
+        teardown()
+        state = .idle
+        onDiagnosticEvent(.stopped)
     }
 
     /// Finish a graceful stop after the recognition task delivered its final
@@ -445,8 +517,11 @@ public final class ComposerDictationController {
     /// return to idle. The engine and session are already stopped by `stop()`.
     /// A no-op once the controller has left `.stopping` (final result and
     /// watchdog can race; whichever lands first wins, the other is ignored).
-    private func finishGraceful() {
+    private func finishGraceful(timedOut: Bool = false) {
         guard state == .stopping else { return }
+        if timedOut {
+            onDiagnosticEvent(.stopTimedOut)
+        }
         finalizeTimeout?.cancel()
         finalizeTimeout = nil
         // The task already finalized; cancelling a finished task is a no-op, and
@@ -457,43 +532,30 @@ public final class ComposerDictationController {
         onText = nil
         baseText = ""
         state = .idle
+        onDiagnosticEvent(.stopped)
     }
 
-    /// Stop the audio engine, remove the input tap, and deactivate the audio
-    /// session. Shared by the graceful stop (which keeps the recognition task and
-    /// callback alive) and the hard `teardown()`. Safe to call repeatedly.
-    private func stopEngineAndSession() {
-        // No-op unless we activated the session. Otherwise this would touch the
-        // audio system on every send/blur/cancel: accessing `audioEngine.inputNode`
-        // powers up the mic route and `setActive(false, .notifyOthersOnDeactivation)`
-        // interrupts other apps' playback (music pausing/resuming on every submit).
-        guard didActivateSession else { return }
-        didActivateSession = false
-        if audioEngine.isRunning {
-            audioEngine.stop()
-        }
-        // The tap must be removed whether or not the engine was running, so a
-        // failed start that installed the tap before `start()` threw does not
-        // leak it onto the input node.
-        audioEngine.inputNode.removeTap(onBus: 0)
-        // Deactivate the audio session so other audio (and the system) reclaim it.
-        // Failure here is non-fatal: the engine is already stopped.
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-    }
-
-    /// Cancel the recognition task, end and drop the request, remove the audio
-    /// tap, stop the engine, deactivate the audio session, and clear the
+    /// Cancel the recognition task, end and drop the request, stop the engine and
+    /// deactivate the session (off-main, via ``audioEngine``), and clear the
     /// callback. Safe to call repeatedly; every reference is nil-checked.
     private func teardown() {
         finalizeTimeout?.cancel()
         finalizeTimeout = nil
+        // Bump the start token so an in-flight engine-start callback sees it was
+        // superseded and discards its result. The `audioEngine.stop()` below is
+        // serialized after that start's activation and before any later start, so
+        // the engine is reliably torn down and never double-started.
+        startToken &+= 1
         task?.cancel()
         task = nil
         request?.endAudio()
         request = nil
-        stopEngineAndSession()
+        // Off the main actor; a no-op if nothing was activated (so a send/blur/
+        // cancel with no dictation in flight never pokes the audio system).
+        audioEngine.stop()
         onText = nil
         baseText = ""
+        receivedResultInCurrentSession = false
     }
 }
 #endif

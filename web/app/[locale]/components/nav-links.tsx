@@ -1,37 +1,57 @@
 "use client";
 
-import { useTranslations } from "next-intl";
+import { useLocale, useTranslations } from "next-intl";
 import { Link } from "../../../i18n/navigation";
+import { fallbackContentLocales } from "../../../i18n/locale-availability";
 import posthog from "posthog-js";
+import { ContentLocaleLink } from "./content-locale-link";
+import { siteHrefs, type SiteHrefs } from "./site-hrefs";
 
-export function NavLinks() {
+export function NavLinks({
+  hrefs = siteHrefs(undefined, "/"),
+}: {
+  /** Where each link goes, for the copy of the site the page is on (site-hrefs.ts). */
+  hrefs?: SiteHrefs;
+} = {}) {
   const t = useTranslations("nav");
+  const locale = useLocale();
   return (
     <>
       <Link
-        href="/docs/getting-started"
+        href={hrefs.docs}
         className="hover:text-foreground transition-colors"
       >
         {t("docs")}
       </Link>
       <Link
-        href="/blog"
+        href={hrefs.blog}
         className="hover:text-foreground transition-colors"
       >
         {t("blog")}
       </Link>
       <Link
-        href="/docs/changelog"
+        href={hrefs.changelog}
         className="hover:text-foreground transition-colors"
       >
         {t("changelog")}
       </Link>
       <Link
-        href="/community"
+        href={hrefs.community}
         className="hover:text-foreground transition-colors"
       >
         {t("community")}
       </Link>
+      <ContentLocaleLink
+        href={hrefs.pricing}
+        currentLocale={locale}
+        contentLocales={fallbackContentLocales}
+        onClick={() =>
+          posthog.capture("cmuxterm_pricing_nav_clicked", { location: "nav" })
+        }
+        className="hover:text-foreground transition-colors"
+      >
+        {t("pricing")}
+      </ContentLocaleLink>
       <a
         href="https://github.com/manaflow-ai/cmux"
         target="_blank"

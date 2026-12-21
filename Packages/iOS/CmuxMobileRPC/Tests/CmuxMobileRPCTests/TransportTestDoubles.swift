@@ -15,6 +15,8 @@ struct TestMobileSyncRuntime: MobileSyncRuntime {
     var pairingRequestTimeoutNanoseconds: UInt64
     var now: @Sendable () -> Date
     var supportsServerPushEvents: Bool
+    var independentEventByteStreamProvider: CmxIndependentEventByteStreamProvider?
+    var independentEventsMergeSurfaceLanes: Bool
 
     init(
         transportFactory: any CmxByteTransportFactory,
@@ -26,8 +28,11 @@ struct TestMobileSyncRuntime: MobileSyncRuntime {
         rpcRequestTimeoutNanoseconds: UInt64 = 30 * 1_000_000_000,
         pairingRequestTimeoutNanoseconds: UInt64 = 30 * 1_000_000_000,
         now: @escaping @Sendable () -> Date = Date.init,
-        supportsServerPushEvents: Bool = true
+        supportsServerPushEvents: Bool = true,
+        independentEventByteStreamProvider: CmxIndependentEventByteStreamProvider? = nil,
+        independentEventsMergeSurfaceLanes: Bool = false
     ) {
+        self.independentEventsMergeSurfaceLanes = independentEventsMergeSurfaceLanes
         self.supportedRouteKinds = supportedRouteKinds
         self.transportFactory = transportFactory
         self.stackAccessTokenProvider = stackAccessTokenProvider ?? {
@@ -45,10 +50,19 @@ struct TestMobileSyncRuntime: MobileSyncRuntime {
         self.pairingRequestTimeoutNanoseconds = pairingRequestTimeoutNanoseconds
         self.now = now
         self.supportsServerPushEvents = supportsServerPushEvents
+        self.independentEventByteStreamProvider = independentEventByteStreamProvider
     }
 }
 
 struct MissingTestStackAccessToken: Error {}
+
+/// A factory a retired client must never reach.
+struct RetiredRouteTransportFactory: CmxByteTransportFactory {
+    func makeTransport(for route: CmxAttachRoute) throws -> any CmxByteTransport {
+        Issue.record("A retired client must not allocate a transport")
+        return ReleasableConnectTransport()
+    }
+}
 
 /// Async-safe one-shot boolean flag used to observe task progress in tests.
 actor AsyncFlag {
@@ -178,5 +192,38 @@ struct QueuedCancellationProbeTransportFactory: CmxByteTransportFactory {
 
     func makeTransport(for route: CmxAttachRoute) throws -> any CmxByteTransport {
         transport
+    }
+}
+
+final class TransportRequestCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: CmxByteTransportRequest?
+
+    func record(_ request: CmxByteTransportRequest) {
+        lock.lock()
+        value = request
+        lock.unlock()
+    }
+
+    func request() -> CmxByteTransportRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+struct IntentRecordingTransportFactory: CmxByteTransportFactory {
+    let transport: QueuedCancellationProbeTransport
+    let capture: TransportRequestCapture
+
+    func makeTransport(for route: CmxAttachRoute) throws -> any CmxByteTransport {
+        transport
+    }
+
+    func makeTransport(
+        for request: CmxByteTransportRequest
+    ) throws -> any CmxByteTransport {
+        capture.record(request)
+        return transport
     }
 }

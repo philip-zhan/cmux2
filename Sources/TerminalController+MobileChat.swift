@@ -1,4 +1,5 @@
 import CmuxAgentChat
+import CmuxMobileHost
 import CmuxTerminal
 import Foundation
 
@@ -8,6 +9,17 @@ import Foundation
 /// the existing mobile terminal injection machinery so chat input behaves
 /// exactly like composer input.
 extension TerminalController {
+    /// Advances both classic Feed attention and mobile agent-chat state from
+    /// the shared accepted-terminal-input seam.
+    @MainActor
+    func noteAcceptedAgentInput(surfaceID: UUID, at: Date = Date()) {
+        _ = agentChatTranscriptService?.noteExplicitInput(
+            surfaceID: surfaceID.uuidString,
+            at: at
+        )
+        FeedCoordinator.shared.noteExplicitInput(surfaceID: surfaceID, at: at)
+    }
+
     /// Actionable error for a chat session whose terminal binding cannot
     /// be resolved even after a hook-store refresh. Surfaces verbatim in the
     /// iOS chat error banner, so it is localized.
@@ -29,10 +41,14 @@ extension TerminalController {
 
     /// Routes one `mobile.chat.*` method to its handler (single dispatch
     /// case in `mobileHostHandleRPC` keeps the god-file growth flat).
-    func v2MobileChatDispatch(method: String, params: [String: Any]) async -> V2CallResult {
+    func v2MobileChatDispatch(
+        method: String,
+        params: [String: Any],
+        executionContext: MobileHostRPCExecutionContext? = nil
+    ) async -> V2CallResult {
         switch method {
         case "mobile.chat.sessions":
-            return v2MobileChatSessions(params: params)
+            return await v2MobileChatSessions(params: params)
         case "mobile.chat.session":
             return v2MobileChatSession(params: params)
         case "mobile.chat.history":
@@ -43,6 +59,19 @@ extension TerminalController {
             return await v2MobileChatInterrupt(params: params)
         case "mobile.chat.answer":
             return await v2MobileChatAnswer(params: params)
+        case "mobile.chat.artifact.stat":
+            return await v2MobileChatArtifactStat(params: params)
+        case "mobile.chat.artifact.fetch":
+            return await v2MobileChatArtifactFetch(
+                params: params,
+                executionContext: executionContext
+            )
+        case "mobile.chat.artifact.thumbnail":
+            return await v2MobileChatArtifactThumbnail(params: params)
+        case "mobile.chat.artifact.list":
+            return await v2MobileChatArtifactList(params: params)
+        case "mobile.chat.artifact.gallery":
+            return await v2MobileChatArtifactGallery(params: params)
         default:
             return .err(code: "method_not_found", message: "Unknown mobile method", data: [
                 "method": method
@@ -73,20 +102,21 @@ extension TerminalController {
     /// still matches its agent against THAT workspace+panel. Each returned
     /// session is re-stamped to W so its seed and live `descriptorChanged`
     /// pushes both scope to the current workspace.
-    func v2MobileChatSessions(params: [String: Any]) -> V2CallResult {
+    func v2MobileChatSessions(params: [String: Any]) async -> V2CallResult {
         let workspaceID = v2String(params, "workspace_id")
         guard let service = agentChatTranscriptService else {
             return .err(code: "unavailable", message: Self.chatServiceUnavailableErrorMessage, data: nil)
         }
-        // Observe-floor detection: kick a throttled, off-main process-table scan
-        // so a live codex/claude launched through any indirection (a subrouter, a
-        // wrapper) that fired no hook is still discovered. Fire-and-forget: a new
-        // detection creates a record that pushes itself to subscribers via
-        // onRecordChanged, so it lands without blocking this list pull.
-        Task { await service.observeAgentProcesses() }
         guard let workspaceID else {
-            // No filter: return all current-agent sessions across workspaces,
-            // resolving each via its stored binding as before.
+            let observedBeforeListing = await service.observeAgentProcessesForListing(
+                surfaceIDs: nil,
+                waitUpTo: .milliseconds(750)
+            )
+            #if DEBUG
+            if !observedBeforeListing {
+                cmuxDebugLog("agentChat.list observeTimedOut workspace=nil")
+            }
+            #endif
             let descriptors = service.sessionRecords(workspaceID: nil)
                 .filter { mobileChatBindingIsCurrentAgent($0) }
                 .map(\.descriptor)
@@ -108,27 +138,33 @@ extension TerminalController {
             return .ok(["sessions": []])
         }
         let workspace = resolved.workspace
+        let terminalSurfaceIDs = Set(mobileTerminalPanels(in: workspace).map(\.id))
+        // Workspace GUI pulls force a scoped scan and wait only to a local deadline.
+        let observedBeforeListing = await service.observeAgentProcessesForListing(
+            surfaceIDs: terminalSurfaceIDs,
+            waitUpTo: .milliseconds(750)
+        )
+        #if DEBUG
+        if !observedBeforeListing {
+            cmuxDebugLog("agentChat.list observeTimedOut workspace=\(workspaceID.prefix(8))")
+        }
+        #endif
         var encoded: [[String: Any]] = []
         #if DEBUG
-        var dropNotInWorkspace = 0, dropDeadPID = 0, kept = 0
+        var dropNotInWorkspace = 0, dropDeadPID = 0, dropEndedMissingTranscript = 0, kept = 0
         let allRecords = service.sessionRecords(workspaceID: nil)
         #endif
         for record in service.sessionRecords(workspaceID: nil) {
             guard let surfaceID = record.surfaceID,
                   let surfaceUUID = UUID(uuidString: surfaceID),
-                  workspace.terminalPanel(for: surfaceUUID) != nil else {
+                  workspace.terminalInputTarget(forPanelID: surfaceUUID) != nil else {
                 #if DEBUG
                 dropNotInWorkspace += 1
                 #endif
                 continue
             }
-            // A LIVE session must still be the current agent on the terminal, so
-            // a reused/restored terminal never exposes a false live toggle. An
-            // ENDED session is RETAINED whenever its surface is a live terminal
-            // in W, regardless of what the terminal runs now: the GUI keeps a
-            // finished conversation visible read-only (input bar disabled), so a
-            // fresh pull must not drop it — dropping it is what made the toggle
-            // go stale and vanish on tap after the agent exited.
+            // Live sessions must match the terminal's current agent. Ended
+            // sessions stay visible read-only while their surface is still in W.
             if record.state != .ended,
                !mobileChatRecordMatchesAgent(record: record) {
                 #if DEBUG
@@ -137,12 +173,18 @@ extension TerminalController {
                 #endif
                 continue
             }
+            if record.state == .ended,
+               !service.shouldListEndedSession(record) {
+                #if DEBUG
+                dropEndedMissingTranscript += 1
+                cmuxDebugLog("agentChat.list drop=endedMissingTranscript session=\(record.sessionID.prefix(8)) kind=\(record.agentKind.sourceName) surface=\(record.surfaceID?.prefix(8) ?? "nil")")
+                #endif
+                continue
+            }
             #if DEBUG
             kept += 1
             #endif
-            // Re-stamp stale-workspace records to W so the seed and live pushes
-            // both scope to the current workspace, then encode the re-stamped
-            // descriptor.
+            // Re-stamp stale-workspace records so seeds and pushes scope to W.
             if record.workspaceID != workspaceID {
                 service.updateSessionWorkspace(sessionID: record.sessionID, workspaceID: workspaceID)
             }
@@ -152,7 +194,7 @@ extension TerminalController {
             }
         }
         #if DEBUG
-        cmuxDebugLog("agentChat.list workspace=\(workspaceID.prefix(8)) total=\(allRecords.count) dropNotInWS=\(dropNotInWorkspace) dropDeadPID=\(dropDeadPID) kept=\(kept) returned=\(encoded.count)")
+        cmuxDebugLog("agentChat.list workspace=\(workspaceID.prefix(8)) total=\(allRecords.count) dropNotInWS=\(dropNotInWorkspace) dropDeadPID=\(dropDeadPID) dropEndedMissingTranscript=\(dropEndedMissingTranscript) kept=\(kept) returned=\(encoded.count)")
         #endif
         return .ok(["sessions": encoded])
     }
@@ -244,12 +286,12 @@ extension TerminalController {
                 "session_id": sessionID
             ])
         }
-        guard let terminalPanel = await mobileChatTerminalPanel(sessionID: sessionID) else {
+        guard let terminalTarget = await mobileChatTerminalTarget(sessionID: sessionID) else {
             return .err(code: "not_found", message: Self.chatTerminalBindingErrorMessage, data: [
                 "session_id": sessionID
             ])
         }
-        let clearResult = mobileChatClearPrompt(terminalPanel)
+        let clearResult = clearAgentPrompt(terminalTarget)
         guard clearResult.accepted else {
             return mobileChatInputError(clearResult)
         }
@@ -271,7 +313,12 @@ extension TerminalController {
             // dropped separator corrupts that shape; surface it.
             let needsSeparator = index < attachments.count - 1 || !text.isEmpty
             if needsSeparator {
-                let separatorResult = terminalPanel.surface.sendInputResult(" ")
+                guard let currentTarget = mobileCanonicalTerminalTarget(params: terminalParams)?.target else {
+                    return .err(code: "not_found", message: Self.chatTerminalBindingErrorMessage, data: [
+                        "session_id": sessionID
+                    ])
+                }
+                let separatorResult = currentTarget.sendInputResult(" ")
                 switch separatorResult {
                 case .sent, .queued:
                     break
@@ -288,24 +335,17 @@ extension TerminalController {
             // Attachment-only send: the image path is sitting pasted at the
             // agent's prompt; submit it so the send actually reaches the
             // agent instead of idling in the line editor.
-            let keyResult = terminalPanel.sendNamedKeyResult("return")
+            guard let currentTarget = mobileCanonicalTerminalTarget(params: terminalParams)?.target else {
+                return .err(code: "not_found", message: Self.chatTerminalBindingErrorMessage, data: [
+                    "session_id": sessionID
+                ])
+            }
+            let keyResult = currentTarget.sendNamedKeyResult("return")
             return .ok(["submitted": keyResult.accepted])
         }
         var pasteParams = terminalParams
         pasteParams["text"] = text
-        return v2MobileTerminalPaste(params: pasteParams)
-    }
-
-    /// Clears any stale text already sitting in the agent's terminal prompt
-    /// before the mobile chat prompt is pasted and submitted.
-    private func mobileChatClearPrompt(_ terminalPanel: TerminalPanel) -> TerminalSurface.NamedKeySendResult {
-        var latestAccepted: TerminalSurface.NamedKeySendResult = .sent
-        for keyName in ["ctrl+a", "ctrl+k", "ctrl+u"] {
-            let result = terminalPanel.sendNamedKeyResult(keyName)
-            guard result.accepted else { return result }
-            latestAccepted = result
-        }
-        return latestAccepted
+        return await v2MobileTerminalPaste(params: pasteParams)
     }
 
     /// `mobile.chat.interrupt`: polite (Esc) or hard (ctrl-C) interrupt of
@@ -315,19 +355,19 @@ extension TerminalController {
             return .err(code: "invalid_params", message: "Missing session_id", data: nil)
         }
         let hard = (params["hard"] as? Bool) ?? false
-        guard let terminalPanel = await mobileChatTerminalPanel(sessionID: sessionID) else {
+        guard let terminalTarget = await mobileChatTerminalTarget(sessionID: sessionID) else {
             return .err(code: "not_found", message: Self.chatTerminalBindingErrorMessage, data: [
                 "session_id": sessionID
             ])
         }
-        let keyResult = terminalPanel.sendNamedKeyResult(hard ? "ctrl+c" : "escape")
+        let keyResult = terminalTarget.sendNamedKeyResult(hard ? "ctrl+c" : "escape")
         guard keyResult.accepted else {
             return .err(code: "surface_unavailable", message: String(
                 localized: "mobile.chat.error.interruptNotAccepted",
                 defaultValue: "Interrupt key was not accepted"
             ), data: nil)
         }
-        terminalPanel.surface.forceRefresh(reason: "mobileHost.chatInterrupt")
+        terminalTarget.forceRefresh(reason: "mobileHost.chatInterrupt")
         return .ok(["interrupted": true, "hard": hard])
     }
 
@@ -338,7 +378,7 @@ extension TerminalController {
               let optionIndex = v2Int(params, "option_index"), optionIndex >= 0, optionIndex < 9 else {
             return .err(code: "invalid_params", message: "Missing session_id or option_index", data: nil)
         }
-        guard let terminalPanel = await mobileChatTerminalPanel(sessionID: sessionID) else {
+        guard let terminalTarget = await mobileChatTerminalTarget(sessionID: sessionID) else {
             return .err(code: "not_found", message: Self.chatTerminalBindingErrorMessage, data: [
                 "session_id": sessionID
             ])
@@ -349,10 +389,10 @@ extension TerminalController {
         let digit = String(optionIndex + 1)
         let isCodex = agentChatTranscriptService?.sessionRecord(sessionID: sessionID)?.agentKind == .codex
         let answerKeys = isCodex ? "\(digit)\r" : digit
-        let sendResult = terminalPanel.surface.sendInputResult(answerKeys)
+        let sendResult = terminalTarget.sendInputResult(answerKeys)
         switch sendResult {
         case .sent, .queued:
-            terminalPanel.surface.forceRefresh(reason: "mobileHost.chatAnswer")
+            terminalTarget.forceRefresh(reason: "mobileHost.chatAnswer")
             return .ok(["answered": true, "option_index": optionIndex])
         case .inputQueueFull, .surfaceUnavailable, .processExited:
             return .err(code: "surface_unavailable", message: String(
@@ -402,7 +442,7 @@ extension TerminalController {
         let params: [String: Any] = ["workspace_id": workspaceID, "surface_id": surfaceID]
         guard let resolved = mobileResolveWorkspaceAndSurface(params: params, requireTerminal: true),
               let surfaceId = resolved.surfaceId,
-              resolved.workspace.terminalPanel(for: surfaceId) != nil else {
+              resolved.workspace.controlSocketTerminalTarget(for: surfaceId) != nil else {
             return false
         }
         return true
@@ -417,7 +457,7 @@ extension TerminalController {
     /// the very value that goes stale after a Mac relaunch — so use this only
     /// for the no-filter path. The workspace-filtered path
     /// (``v2MobileChatSessions``) resolves the surface to its CURRENT workspace
-    /// and calls ``mobileChatRecordMatchesAgent(record:workspace:terminalPanel:)``
+    /// and calls ``mobileChatRecordMatchesAgent(record:)``
     /// directly.
     private func mobileChatBindingIsCurrentAgent(_ record: AgentChatSessionRecord) -> Bool {
         guard let workspaceID = record.workspaceID,
@@ -427,7 +467,7 @@ extension TerminalController {
                   requireTerminal: true
               ),
               let surfaceId = resolved.surfaceId,
-              resolved.workspace.terminalPanel(for: surfaceId) != nil else {
+              resolved.workspace.controlSocketTerminalTarget(for: surfaceId) != nil else {
             return false
         }
         return mobileChatRecordMatchesAgent(record: record)
@@ -452,7 +492,7 @@ extension TerminalController {
         return kill(pid_t(pid), 0) == 0 || errno == EPERM
     }
 
-    private func mobileChatTerminalPanel(sessionID: String) async -> TerminalPanel? {
+    private func mobileChatTerminalTarget(sessionID: String) async -> ControlTerminalSocketTarget? {
         guard let terminalParams = await mobileChatTerminalParams(sessionID: sessionID),
               let resolved = mobileResolveWorkspaceAndSurface(params: terminalParams, requireTerminal: true),
               let surfaceId = resolved.surfaceId else {
@@ -461,21 +501,7 @@ extension TerminalController {
             #endif
             return nil
         }
-        return resolved.workspace.terminalPanel(for: surfaceId)
+        return resolved.workspace.controlSocketTerminalTarget(for: surfaceId)
     }
 
-    private func mobileChatInputError(_ keyResult: TerminalSurface.NamedKeySendResult) -> V2CallResult {
-        switch keyResult {
-        case .inputQueueFull:
-            return .err(code: "input_queue_full", message: Self.terminalInputQueueFullMessage, data: nil)
-        case .surfaceUnavailable:
-            return .err(code: "surface_unavailable", message: Self.terminalSurfaceUnavailableMessage, data: nil)
-        case .processExited:
-            return .err(code: "process_exited", message: Self.terminalProcessExitedMessage, data: nil)
-        case .unknownKey:
-            return .err(code: "surface_unavailable", message: Self.terminalSurfaceUnavailableMessage, data: nil)
-        case .sent, .queued:
-            return .ok(["accepted": true])
-        }
-    }
 }

@@ -1,26 +1,17 @@
 import {
-  jsonResponse,
-  notFoundVm,
+  vmErrorResponse,
   withAuthedVmApiRoute,
 } from "../../../../../services/vms/routeHelpers";
 import { setSpanAttributes } from "../../../../../services/telemetry";
-import { isVmNotFoundError } from "../../../../../services/vms/errors";
-import { openSshEndpoint, runVmWorkflow } from "../../../../../services/vms/workflows";
 
-export const dynamic = "force-dynamic";
+// `cmux vm ssh-info <id>` and `cmux vm ssh --ssh` ask this route for raw SSH
+// credentials. Managed Cloud VMs do not mint them (see services/vms/README.md,
+// "Provider matrix"): sessions run over the cmux-remote daemon. The route
+// exists so those clients get a typed, non-retryable answer they already
+// understand (501 vm_attach_transport_unsupported, which `vm ssh` falls back
+// from) instead of the framework's HTML 404, which reads as a missing machine.
+export const maxDuration = 10;
 
-/**
- * Returns the SSH endpoint the mac client will dial to reach this VM's cmuxd-remote.
- *
- * Freestyle response shape: `{ host: "vm-ssh.freestyle.sh", port: 22,
- * username: "<vmId>+cmux", credential: { kind: "password", value: "<one-time token>" } }`.
- * Mac client hands this to the existing `cmux ssh` transport; no Next.js in the data plane.
- *
- * E2B returns 501-ish (provider throws) because E2B sandboxes don't expose raw TCP.
- *
- * Short-lived: each call mints a fresh identity + token. The Postgres-backed VM workflow revokes
- * the identity alongside the VM on destroy, so idle sessions don't accumulate zombie credentials.
- */
 export async function POST(
   request: Request,
   { params }: { params: Promise<{ id: string }> },
@@ -28,19 +19,20 @@ export async function POST(
   return withAuthedVmApiRoute(
     request,
     "/api/vm/[id]/ssh-endpoint",
-    { "cmux.vm.operation": "open_ssh" },
-    "/api/vm/[id]/ssh-endpoint failed",
-    async ({ user, span }) => {
+    { "cmux.vm.operation": "ssh_endpoint" },
+    "/api/vm/[id]/ssh-endpoint POST failed",
+    async ({ span }) => {
       const { id } = await params;
       setSpanAttributes(span, { "cmux.vm.id": id });
-      try {
-        const endpoint = await runVmWorkflow(openSshEndpoint({ userId: user.id, providerVmId: id }));
-        setSpanAttributes(span, { "cmux.ssh.credential_kind": endpoint.credential.kind });
-        return jsonResponse(endpoint);
-      } catch (err) {
-        if (isVmNotFoundError(err)) return notFoundVm(id);
-        throw err;
-      }
+      return vmErrorResponse({
+        error: "vm_attach_transport_unsupported",
+        status: 501,
+        message: "Cloud VMs do not hand out SSH credentials. Sessions run over the cmux remote connection.",
+        action: `Open the machine with \`cmux vm ssh ${id}\` or \`cmux vm attach ${id}\`; copy files with \`cmux vm push\`.`,
+        phase: "attach",
+        retryable: false,
+        details: { requestedTransport: "ssh", supportedTransports: ["cmux-remote"] },
+      });
     },
   );
 }

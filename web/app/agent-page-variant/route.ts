@@ -1,6 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import {
   buildLlmsText,
+  isEnglishOnlyAgentPage,
   resolveAgentPageVariant,
 } from "../lib/agent-page-paths";
 import {
@@ -8,7 +9,9 @@ import {
   headersForCanonicalFetch,
 } from "../lib/agent-page-canonical-fetch";
 import { sameOriginRedirectUrl } from "../lib/agent-page-redirects";
+import { requestOrigin } from "../lib/request-origin";
 import {
+  canonicalUrlFromHtml,
   headersForAgentPage,
   headersForLlmsTxt,
   localeFromCanonicalPath,
@@ -16,8 +19,6 @@ import {
   plainTextFromMarkdown,
 } from "../lib/agent-page-markdown";
 
-export const runtime = "nodejs";
-export const dynamic = "force-dynamic";
 
 const CANONICAL_FETCH_TIMEOUT_MS = 5_000;
 
@@ -30,7 +31,7 @@ export async function GET(request: NextRequest) {
     return new NextResponse("Not found\n", { status: 404 });
   }
 
-  const origin = request.nextUrl.origin;
+  const origin = requestOrigin(request);
 
   if (variant.kind === "llms") {
     return new NextResponse(buildLlmsText(origin), {
@@ -38,13 +39,14 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  const htmlUrl = new URL(request.url);
+  const htmlUrl = new URL(request.nextUrl.pathname, origin);
   htmlUrl.pathname = variant.canonicalPath;
   htmlUrl.search = "";
 
   const canonicalFetchHeaders = headersForCanonicalFetch({
     requestHeaders: request.headers,
     searchParams: request.nextUrl.searchParams,
+    englishOnly: isEnglishOnlyAgentPage(variant.canonicalPath),
   });
 
   const htmlResponse = await fetchCanonicalHtml(htmlUrl, canonicalFetchHeaders);
@@ -55,11 +57,10 @@ export async function GET(request: NextRequest) {
     return new NextResponse("Not found\n", { status: 404 });
   }
 
-  const sourceUrl = canonicalUrlFromResponse(htmlResponse, htmlUrl);
-  const markdown = markdownFromHtml({
-    html: await htmlResponse.text(),
-    sourceUrl,
-  });
+  const html = await htmlResponse.text();
+  const sourceUrl =
+    canonicalUrlFromHtml(html) ?? canonicalUrlFromResponse(htmlResponse, htmlUrl);
+  const markdown = markdownFromHtml({ html, sourceUrl });
   const body =
     variant.format === "txt" ? plainTextFromMarkdown(markdown) : markdown;
   return new NextResponse(body, {

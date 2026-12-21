@@ -1,4 +1,7 @@
 import AppKit
+import CmuxBrowser
+import CmuxDiffComments
+import CmuxWorkspaces
 import Foundation
 import WebKit
 
@@ -52,11 +55,19 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     private let store: DiffCommentStore
+    private let preferencesStore: DiffViewerPreferencesStore
+    private let viewedFilesStore: DiffViewerViewedFilesStore
 
-    init(store: DiffCommentStore? = nil) {
-        // Default resolved in the MainActor body: a `.shared` default argument
+    init(
+        store: DiffCommentStore? = nil,
+        preferencesStore: DiffViewerPreferencesStore? = nil,
+        viewedFilesStore: DiffViewerViewedFilesStore? = nil
+    ) {
+        // Defaults resolved in the MainActor body: a `.shared` default argument
         // would evaluate in the caller's nonisolated context and warn.
         self.store = store ?? DiffCommentStore.shared
+        self.preferencesStore = preferencesStore ?? DiffViewerPreferencesStore.shared
+        self.viewedFilesStore = viewedFilesStore ?? DiffViewerViewedFilesStore.shared
     }
 
     /// Adds the reply handler to a user content controller exactly once.
@@ -112,11 +123,11 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     static func isTrustedDiffViewerFrame(_ frameInfo: WKFrameInfo) -> Bool {
-        guard frameInfo.isMainFrame,
-              let token = diffViewerToken(from: frameInfo.request.url) else {
-            return false
-        }
-        return CmuxDiffViewerURLSchemeHandler.shared.hasActiveSession(token: token)
+        frameInfo.isMainFrame && isTrustedDiffViewerURL(frameInfo.request.url)
+    }
+
+    static func isTrustedDiffViewerURL(_ url: URL?) -> Bool {
+        DiffViewerSessionTrustRegistry.shared.isTrustedDiffViewerURL(url)
     }
 
     /// Extracts the diff viewer session token from a live page URL. Unlike
@@ -150,6 +161,23 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
             throw BridgeError.invalidRequest("Malformed bridge request")
         }
         let params = body["params"] as? [String: Any] ?? [:]
+
+        // Viewer display preferences are global (not per-repo), so they are
+        // handled before the repoRoot requirement the comment methods share.
+        switch method {
+        case "viewerPrefs.get":
+            return ["preferences": preferencesStore.preferences()]
+        case "viewerPrefs.set":
+            guard let rawPreferences = params["preferences"] as? [String: Any] else {
+                throw BridgeError.invalidRequest("Missing preferences")
+            }
+            return ["preferences": preferencesStore.merge(rawPreferences)]
+        case "viewedFiles.list", "viewedFiles.set", "viewedFiles.clear":
+            return try handleViewedFiles(method: method, params: params)
+        default:
+            break
+        }
+
         guard let repoRoot = (params["repoRoot"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !repoRoot.isEmpty else {
             throw BridgeError.invalidRequest("Missing repoRoot")
@@ -165,7 +193,8 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
                     registerPending(comment, repoRoot: repoRoot, workspaceId: workspace.id)
                 }
             }
-            return ["comments": comments.map(Self.commentJSON)]
+            let payload = DiffCommentPayload()
+            return ["comments": comments.map(payload.json)]
         case "comments.save":
             guard let commentParams = params["comment"] as? [String: Any],
                   let comment = Self.comment(fromJSON: commentParams) else {
@@ -175,15 +204,73 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
             if let workspace = try? resolveWorkspace(for: webView) {
                 registerPending(saved, repoRoot: repoRoot, workspaceId: workspace.id)
             }
-            return ["comment": Self.commentJSON(saved)]
+            return ["comment": DiffCommentPayload().json(saved)]
         case "comments.delete":
             guard let rawId = params["id"] as? String, let id = UUID(uuidString: rawId) else {
                 throw BridgeError.invalidRequest("Missing comment id")
             }
             DiffCommentSubmissionPool.shared.removePending(commentId: id)
             return ["deleted": store.delete(id: id, repoRoot: repoRoot)]
+        case "files.openInEditor":
+            guard let path = params["path"] as? String,
+                  let fileURL = Self.fileURL(repoRoot: repoRoot, relativePath: path) else {
+                throw BridgeError.invalidRequest("Missing or invalid file path")
+            }
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                throw BridgeError.invalidRequest("File no longer exists")
+            }
+            // Same opener as terminal Cmd-click and the file explorer, so the
+            // diff viewer honors the user's preferred editor setting.
+            PreferredEditorService(defaults: .standard).open(fileURL)
+            return ["opened": fileURL.path]
         default:
             throw BridgeError.invalidRequest("Unsupported method '\(method)'")
+        }
+    }
+
+    /// Resolves a diff path (repository-relative) to a file URL inside
+    /// `repoRoot`. Returns nil for empty paths and for paths that escape the
+    /// repository root (`..`, absolute paths elsewhere).
+    nonisolated static func fileURL(repoRoot: String, relativePath: String) -> URL? {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        let root = URL(fileURLWithPath: repoRoot, isDirectory: true).standardizedFileURL
+        let candidate = trimmed.hasPrefix("/")
+            ? URL(fileURLWithPath: trimmed).standardizedFileURL
+            : root.appendingPathComponent(trimmed).standardizedFileURL
+        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
+        guard candidate.path.hasPrefix(rootPath) else { return nil }
+        return candidate
+    }
+
+    // MARK: - Viewed files
+
+    /// Per-file "Viewed" state, scoped by repository root plus diff source
+    /// identity (`unstaged`, `staged`, `branch:<base>`, `patch:<path>`, ...).
+    private func handleViewedFiles(method: String, params: [String: Any]) throws -> Any {
+        guard let rawScope = params["scope"] as? [String: Any],
+              let repoRoot = (rawScope["repoRoot"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let source = (rawScope["source"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !repoRoot.isEmpty, !source.isEmpty else {
+            throw BridgeError.invalidRequest("Missing viewed files scope")
+        }
+        let scope = DiffViewerViewedFilesStore.Scope(repoRoot: repoRoot, source: source)
+        switch method {
+        case "viewedFiles.list":
+            return ["files": viewedFilesStore.jsonEntries(scope: scope)]
+        case "viewedFiles.set":
+            guard let file = params["file"] as? [String: Any],
+                  let path = file["path"] as? String, !path.isEmpty,
+                  let fingerprint = file["fingerprint"] as? String, !fingerprint.isEmpty else {
+                throw BridgeError.invalidRequest("Malformed viewed file")
+            }
+            let entry = viewedFilesStore.markViewed(scope: scope, path: path, fingerprint: fingerprint)
+            return ["file": ["path": entry.path, "fingerprint": entry.fingerprint]]
+        default:
+            guard let path = params["path"] as? String, !path.isEmpty else {
+                throw BridgeError.invalidRequest("Missing viewed file path")
+            }
+            return ["cleared": viewedFilesStore.clear(scope: scope, path: path)]
         }
     }
 
@@ -223,26 +310,6 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     // MARK: - JSON mapping
 
-    nonisolated private static func commentJSON(_ comment: DiffComment) -> [String: Any] {
-        let formatter = ISO8601DateFormatter()
-        var json: [String: Any] = [
-            "id": comment.id.uuidString,
-            "filePath": comment.filePath,
-            "side": comment.side,
-            "startLine": comment.startLine,
-            "endLine": comment.endLine,
-            "lineText": comment.lineText,
-            "message": comment.message,
-            "submissionText": comment.submissionText ?? "",
-            "createdAt": formatter.string(from: comment.createdAt),
-            "updatedAt": formatter.string(from: comment.updatedAt)
-        ]
-        if let endSide = comment.endSide {
-            json["endSide"] = endSide
-        }
-        return json
-    }
-
     nonisolated private static func comment(fromJSON json: [String: Any]) -> DiffComment? {
         guard let filePath = json["filePath"] as? String, !filePath.isEmpty,
               let side = json["side"] as? String,
@@ -267,5 +334,49 @@ final class DiffCommentsBridge: NSObject, WKScriptMessageHandlerWithReply {
             createdAt: now,
             updatedAt: now
         )
+    }
+}
+
+extension BrowserPanel {
+    func hasCurrentURL(_ expectedURL: String) -> Bool {
+        (webView.url ?? currentURL)?.absoluteString == expectedURL
+    }
+
+    func beginAutomationNavigationFromCLI(
+        _ url: String,
+        expectedURL: String? = nil
+    ) -> (ticket: BrowserAutomationNavigationTicket, targetURL: URL)? {
+        guard expectedURL.map(hasCurrentURL) != false else { return nil }
+        let targetURL: URL
+        if let internalURL = URL(string: url),
+           internalURL.scheme == CmuxDiffViewerURLSchemeHandler.scheme {
+            guard CmuxDiffViewerURLSchemeHandler.shared.allowsNavigation(to: internalURL) else { return nil }
+            targetURL = internalURL
+        } else {
+            guard let resolvedNavigation = resolveSmartNavigation(from: url) else { return nil }
+            targetURL = resolvedNavigation.url
+            return (
+                beginAutomationNavigation(
+                    to: targetURL,
+                    recordTypedNavigation: resolvedNavigation.recordTypedNavigation
+                ),
+                targetURL
+            )
+        }
+        return (beginAutomationNavigation(to: targetURL, recordTypedNavigation: false), targetURL)
+    }
+}
+
+extension CmuxDiffViewerURLSchemeHandler {
+    func allowsNavigation(to url: URL) -> Bool {
+        guard url.scheme == Self.scheme,
+              url.user == nil,
+              url.password == nil,
+              url.port == nil,
+              url.query == nil,
+              url.fragment == nil else {
+            return false
+        }
+        return registeredFile(for: url) != nil
     }
 }

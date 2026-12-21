@@ -1,68 +1,15 @@
+import CmuxCloud
 import AppKit
 import Bonsplit
+import CmuxBrowser
+import CmuxCore
 import CmuxFoundation
+import CmuxSettings
 import ObjectiveC
 import WebKit
 #if canImport(Security)
 import Security
 #endif
-
-func browserPopupContentRect(
-    requestedWidth: CGFloat?,
-    requestedHeight: CGFloat?,
-    requestedX: CGFloat?,
-    requestedTopY: CGFloat?,
-    visibleFrame: NSRect,
-    defaultWidth: CGFloat = 800,
-    defaultHeight: CGFloat = 600,
-    minWidth: CGFloat = 200,
-    minHeight: CGFloat = 150
-) -> NSRect {
-    let clampedWidth = min(max(requestedWidth ?? defaultWidth, minWidth), visibleFrame.width)
-    let clampedHeight = min(max(requestedHeight ?? defaultHeight, minHeight), visibleFrame.height)
-
-    let x: CGFloat
-    let y: CGFloat
-    if let requestedX, let requestedTopY {
-        x = max(visibleFrame.minX, min(requestedX, visibleFrame.maxX - clampedWidth))
-
-        // Web content expresses popup Y as distance from the screen's top edge,
-        // while AppKit window origins are bottom-up.
-        let appKitY = visibleFrame.maxY - requestedTopY - clampedHeight
-        y = max(visibleFrame.minY, min(appKitY, visibleFrame.maxY - clampedHeight))
-    } else {
-        x = visibleFrame.midX - clampedWidth / 2
-        y = visibleFrame.midY - clampedHeight / 2
-    }
-
-    return NSRect(x: x, y: y, width: clampedWidth, height: clampedHeight)
-}
-
-private func browserPopupPanelShouldSuppressStaleCloseTabShortcut(_ event: NSEvent) -> Bool {
-    let closeTabShortcut = KeyboardShortcutSettings.shortcut(for: .closeTab)
-    guard closeTabShortcut.isUnbound || closeTabShortcut != KeyboardShortcutSettings.Action.closeTab.defaultShortcut else {
-        return false
-    }
-    return KeyboardShortcutSettings.Action.closeTab.defaultShortcut.matches(event: event)
-}
-
-/// NSPanel subclass that intercepts the configured Close Tab shortcut before the swizzled
-/// `cmux_performKeyEquivalent` can dispatch it to the main menu's
-/// "Close Tab" action (which would close the parent browser tab).
-final class BrowserPopupPanel: NSPanel {
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if AppDelegate.shared?.handleBrowserPopupCloseShortcutKeyEquivalent(event: event, popupWindow: self) == true {
-            return true
-        }
-        if browserPopupPanelShouldSuppressStaleCloseTabShortcut(event) {
-            #if DEBUG
-            cmuxDebugLog("popup.panel.closeShortcut suppressStaleDefault")
-            #endif
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
-    }
-}
 
 /// Hosts a popup `CmuxWebView` in a standalone `NSPanel`, created when a page
 /// calls `window.open()` (scripted new-window requests).
@@ -79,6 +26,9 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
 
     let webView: CmuxWebView
     private let browserContext: BrowserPopupBrowserContext
+    var refusesProxyAuthenticationChallenges: Bool {
+        browserContext.refusesProxyAuthenticationChallenges
+    }
     private let panel: NSPanel
     private let urlLabel: NSTextField, urlLabelHeightConstraint: NSLayoutConstraint
     private weak var openerPanel: BrowserPanel?
@@ -90,6 +40,7 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
     private let popupUIDelegate: PopupUIDelegate
     private let popupNavigationDelegate: PopupNavigationDelegate
     private let downloadDelegate: BrowserDownloadDelegate
+    private let externalNavigationHandler: BrowserExternalNavigationHandler
     private let webAuthnCoordinator: BrowserWebAuthnCoordinator
     private var sslTrustBypassMessageHandler: BrowserSSLTrustBypassMessageHandler?
     private var globalFontObserver: GlobalFontMagnificationChangeObserver?
@@ -117,13 +68,13 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
         // Create popup web view with WebKit's supplied configuration after
         // overlaying the opener's browser context so OAuth popups keep cmux's
         // shared cookie/storage scope and opener linkage.
-        let webView = CmuxWebView(frame: .zero, configuration: configuration)
+        let webView = CmuxWebView(frame: .zero, configuration: configuration, host: CmuxWebViewAppHost())
         webView.allowsBackForwardNavigationGestures = true
         if #available(macOS 13.3, *) {
             webView.isInspectable = true
         }
         webView.underPageBackgroundColor = GhosttyBackgroundTheme.currentColor()
-        webView.customUserAgent = BrowserUserAgentSettings.safariUserAgent
+        webView.applyBrowserUserAgentPolicy(for: nil)
         BrowserThemeSettings.apply(openerPanel?.currentBrowserThemeMode ?? BrowserThemeSettings.mode(), to: webView)
         self.webView = webView
         self.webAuthnCoordinator = BrowserWebAuthnCoordinator()
@@ -179,9 +130,16 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
         self.urlLabelHeightConstraint = urlLabel.heightAnchor.constraint(equalToConstant: 16)
 
         // Build delegate objects before super.init so they can be assigned
-        let uiDel = PopupUIDelegate()
-        let navDel = PopupNavigationDelegate()
+        let externalNavigationHandler = BrowserExternalNavigationHandler()
+        self.externalNavigationHandler = externalNavigationHandler
+        let uiDel = PopupUIDelegate(externalNavigationHandler: externalNavigationHandler)
+        let navDel = PopupNavigationDelegate(externalNavigationHandler: externalNavigationHandler)
         let dlDel = BrowserDownloadDelegate()
+        let appLinkHandler: (URL) -> Bool = { [weak openerPanel] url in
+            openerPanel?.openAppLinkInBrowserSplit?(url) ?? false
+        }
+        uiDel.openAppLinkInBrowserSplit = appLinkHandler
+        navDel.openAppLinkInBrowserSplit = appLinkHandler
         self.popupUIDelegate = uiDel
         self.popupNavigationDelegate = navDel
         self.downloadDelegate = dlDel
@@ -221,6 +179,11 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
         uiDel.controller = self
         navDel.controller = self
         navDel.downloadDelegate = dlDel
+        dlDel.savePanelParentWindow = { [weak panel] in
+            panel
+        }
+        webView.cmuxDownloadDelegate = dlDel
+        webView.onSubframeDownloadIntent = { [weak navDel] in navDel?.recordSubframeDownloadIntent($0) }
         webView.uiDelegate = uiDel
         webView.navigationDelegate = navDel
         let sslTrustBypassMessageHandler = BrowserSSLTrustBypassMessageHandler(
@@ -240,11 +203,27 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
 
         // Context menu "Open Link in New Tab" → open in opener's workspace,
         // not as a nested popup. Falls back to system browser if opener is gone.
-        webView.onContextMenuOpenLinkInNewTab = { [weak self] url in
+        webView.onContextMenuOpenLinkInNewTab = { [weak self] url, sourceIsLocalFile in
             if let opener = self?.openerPanel {
-                opener.openLinkInNewTab(url: url)
-            } else {
-                NSWorkspace.shared.open(url)
+                opener.openContextMenuLinkInNewTab(url: url, sourceIsLocalFile: sourceIsLocalFile)
+                return
+            }
+
+            // A popup without an opener cannot create a sibling tab, but a
+            // configured rule still gets the shared canonicalization and
+            // fail-closed opener handling before the system fallback.
+            guard let self else { return }
+            switch self.externalNavigationHandler.openConfiguredExternallyResult(
+                url,
+                navigationType: .linkActivated,
+                targetFrameIsMain: true
+            ) {
+            case .opened:
+                return
+            case .failed:
+                browserPresentExternalNavigationFailure(for: url, in: self.webView)
+            case .notConfigured:
+                _ = NSWorkspace.shared.open(url)
             }
         }
 
@@ -258,7 +237,10 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
         urlObservation = webView.observe(\.url, options: [.new]) { [weak self, weak navDel] _, change in
             let observedDisplayURL = change.newValue??.absoluteString ?? ""
             Task { @MainActor [weak self, weak navDel] in
-                self?.urlLabel.stringValue = navDel?.activeErrorPageDisplayURL?.absoluteString ?? observedDisplayURL
+                self?.urlLabel.stringValue = navDel?.activePolicyBlockedURL
+                    .map { BrowserURLAllowlistBlockedPage.safeDisplayOrigin(for: $0) }
+                    ?? navDel?.activeErrorPageDisplayURL?.absoluteString
+                    ?? observedDisplayURL
             }
         }
 
@@ -281,6 +263,11 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
 
     // MARK: - Child popup tracking
 
+    /// This popup's web view and those of its nested popups.
+    var webViewsIncludingChildPopups: [WKWebView] {
+        [webView] + childPopups.flatMap(\.webViewsIncludingChildPopups)
+    }
+
     func addChildPopup(_ child: BrowserPopupWindowController) {
         childPopups.append(child)
     }
@@ -301,6 +288,24 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
     func closePopup() {
         WebViewInspectorTeardown.closeAllInspectors(in: panel)
         panel.close() // triggers windowWillClose
+    }
+
+    /// Applies the current URL allowlist to this popup and nested popups.
+    func enforceURLAllowlistPolicy() {
+        popupNavigationDelegate.enforceURLAllowlistPolicy(in: webView)
+        for child in childPopups {
+            child.enforceURLAllowlistPolicy()
+        }
+    }
+
+    fileprivate func showBlockedURLAllowlist(_ url: URL) {
+        urlLabel.stringValue = BrowserURLAllowlistBlockedPage.safeDisplayOrigin(for: url)
+        let policy = BrowserURLAllowlistPolicy(defaults: .standard)
+        panel.title = BrowserURLAllowlistBlockedPage.title(isManaged: policy.isManaged)
+    }
+
+    fileprivate func blockURLAllowlistNavigation(_ url: URL, in webView: WKWebView) {
+        popupNavigationDelegate.blockURLAllowlistNavigation(url, in: webView)
     }
 
     func closeAllChildPopups() {
@@ -326,7 +331,7 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
 
         WebViewInspectorTeardown.closeInspector(for: webView)
         closeAllChildPopups()
-        popupNavigationDelegate.cancelPendingHTTPBasicAuthPrompts()
+        popupNavigationDelegate.cancelPendingAuthenticationPrompts()
 
         // Invalidate observations
         titleObservation?.invalidate()
@@ -395,6 +400,11 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
     fileprivate func requestNavigation(_ request: URLRequest, in webView: WKWebView) {
         guard let url = request.url else { return }
 
+        guard BrowserURLAllowlistPolicy(defaults: .standard).allows(url) else {
+            popupNavigationDelegate.blockURLAllowlistNavigation(url, in: webView)
+            return
+        }
+
         if browserShouldBlockInsecureHTTPURL(url) {
             presentInsecureHTTPAlert(for: url, in: webView) { [weak webView] policy in
                 guard policy == .allow, let webView else { return }
@@ -460,8 +470,18 @@ final class BrowserPopupWindowController: NSObject, NSWindowDelegate {
 
 // MARK: - PopupUIDelegate
 
-private class PopupUIDelegate: NSObject, WKUIDelegate {
+@MainActor
+private final class PopupUIDelegate: BrowserPDFPreviewActionUIDelegate {
+    private let externalNavigationHandler: BrowserExternalNavigationHandler
     weak var controller: BrowserPopupWindowController?
+    var openAppLinkInBrowserSplit: ((URL) -> Bool)?
+
+    init(externalNavigationHandler: BrowserExternalNavigationHandler) {
+        self.externalNavigationHandler = externalNavigationHandler
+        super.init()
+    }
+
+    deinit {}
 
     func webViewDidClose(_ webView: WKWebView) {
         #if DEBUG
@@ -476,6 +496,51 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if navigationAction.navigationType == .linkActivated,
+               navigationAction.targetFrame?.isMainFrame != false,
+               let appLink = BrowserAppLinkOpenRequest(
+                   url: url,
+                   webOrigin: AuthEnvironment.appSessionHandoffOrigin
+               ),
+               openAppLinkInBrowserSplit?(appLink.destinationURL) == true {
+                return nil
+            }
+            switch externalNavigationHandler.openConfiguredExternallyResult(
+                url,
+                navigationType: navigationAction.navigationType,
+                targetFrameIsMain: navigationAction.targetFrame?.isMainFrame
+            ) {
+            case .opened:
+                return nil
+            case .failed:
+                browserPresentExternalNavigationFailure(
+                    for: url,
+                    in: webView
+                )
+                return nil
+            case .notConfigured:
+                break
+            }
+        }
+
+        if let url = navigationAction.request.url,
+           navigationAction.targetFrame?.isMainFrame != false,
+           url.scheme?.lowercased() != AuthEnvironment.callbackScheme.lowercased(),
+           !BrowserURLAllowlistPolicy(defaults: .standard).allows(url) {
+            return nil
+        }
+
+        if let url = navigationAction.request.url,
+           BrowserAuthCallbackNavigationPolicy.shouldBlockExternalNavigation(url) {
+#if DEBUG
+            cmuxDebugLog(
+                "popup.createWebView kind=blockUntrustedAuthCallback scheme=\(url.scheme ?? "nil")"
+            )
+#endif
+            return nil
+        }
+
         if let url = navigationAction.request.url,
            browserShouldRouteExternalNavigation(url) {
             browserHandleExternalNavigation(
@@ -498,10 +563,12 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         )
 
         if isScriptedPopup {
-            return controller?.createNestedPopup(
+            let popupWebView = controller?.createNestedPopup(
                 configuration: configuration,
                 windowFeatures: windowFeatures
             )
+            popupWebView?.applyBrowserUserAgentPolicy(for: navigationAction.request.url)
+            return popupWebView
         }
 
         if navigationAction.request.url != nil {
@@ -620,8 +687,16 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
 
 @MainActor private class PopupNavigationDelegate: NSObject, WKNavigationDelegate {
     weak var controller: BrowserPopupWindowController?
+    private let externalNavigationHandler: BrowserExternalNavigationHandler
+    var openAppLinkInBrowserSplit: ((URL) -> Bool)?
     var downloadDelegate: WKDownloadDelegate?
+    private let authCallbackNavigationPolicy = BrowserAuthCallbackNavigationPolicy(
+        trustedSourcePageOrigin: AuthEnvironment.appSessionHandoffOrigin,
+        callbackScheme: AuthEnvironment.callbackScheme
+    )
+    private let subframeDownloadIntents = BrowserSubframeDownloadIntentTracker()
     private let basicAuthPromptCoordinator = BrowserHTTPBasicAuthPromptCoordinator()
+    private let clientCertificateAuthenticationController = BrowserClientCertificateAuthenticationController()
     private let sslBypassState = BrowserSSLTrustBypassState()
     private var lastAttemptedURL: URL?
     private var lastAttemptedRequest: URLRequest?
@@ -631,9 +706,18 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
     private var activeSSLTrustBypassReplayRequest: URLRequest?
     private(set) var activeErrorPageDisplayURL: URL?
     private var activeSSLTrustBypassErrorPageRetryRequest: URLRequest?
+    private(set) var activePolicyBlockedURL: URL?
 
-    func cancelPendingHTTPBasicAuthPrompts() {
+    init(
+        externalNavigationHandler: BrowserExternalNavigationHandler
+    ) {
+        self.externalNavigationHandler = externalNavigationHandler
+        super.init()
+    }
+
+    func cancelPendingAuthenticationPrompts() {
         basicAuthPromptCoordinator.cancelAll()
+        clientCertificateAuthenticationController.cancelAll()
     }
 
     private func recordAttemptedRequest(_ request: URLRequest) {
@@ -642,6 +726,7 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         activeSSLTrustBypassErrorPageFailedURL = nil
         activeSSLTrustBypassReplayRequest = nil
         activeErrorPageDisplayURL = nil
+        activePolicyBlockedURL = nil
         activeSSLTrustBypassErrorPageRetryRequest = nil
         lastAttemptedURL = request.url
         if sslBypassState.canRetainRequestForReplay(request) {
@@ -661,6 +746,7 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         }
         activeSSLTrustBypassReplayRequest = nil
         activeErrorPageDisplayURL = nil
+        activePolicyBlockedURL = nil
         activeSSLTrustBypassErrorPageRetryRequest = nil
         lastAttemptedRequest = nil
         lastAttemptedRequestWasDiscardedForReplay = false
@@ -686,6 +772,12 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         decidePolicyFor navigationAction: WKNavigationAction,
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
+        let decisionHandler = BrowserNavigationActionDecisionHandler(
+            decisionHandler,
+            fallbackPolicy: WKNavigationActionPolicy.cancel,
+            label: "PopupNavigationDelegate.navigationAction"
+        ).closure
+
         if let url = navigationAction.request.url,
            url.scheme == "cmux-browser-action",
            url.host == "bypass-ssl" {
@@ -696,6 +788,85 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
 
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow)
+            return
+        }
+
+        if navigationAction.navigationType == .linkActivated,
+           navigationAction.targetFrame?.isMainFrame != false,
+           let appLink = BrowserAppLinkOpenRequest(
+               url: url,
+               webOrigin: AuthEnvironment.appSessionHandoffOrigin
+           ),
+           openAppLinkInBrowserSplit?(appLink.destinationURL) == true {
+            decisionHandler(.cancel)
+            return
+        }
+
+        switch externalNavigationHandler.openConfiguredExternallyResult(
+            url,
+            navigationType: navigationAction.navigationType,
+            targetFrameIsMain: navigationAction.targetFrame?.isMainFrame,
+            onOpened: { [self] in
+                clearAttemptedRequest(discardPendingBypasses: true)
+            }
+        ) {
+        case .opened:
+            decisionHandler(.cancel)
+            return
+        case .failed:
+            clearAttemptedRequest(discardPendingBypasses: true)
+            decisionHandler(.cancel)
+            browserPresentExternalNavigationFailure(
+                for: url,
+                in: webView
+            )
+            return
+        case .notConfigured:
+            break
+        }
+
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame != false
+        if url.scheme?.lowercased() != AuthEnvironment.callbackScheme.lowercased(),
+           !BrowserURLAllowlistPolicy(defaults: .standard).allows(url) {
+            decisionHandler(.cancel)
+            if isMainFrame {
+                blockURLAllowlistNavigation(url, in: webView)
+            }
+            return
+        }
+
+        let authCallbackDisposition = authCallbackNavigationPolicy.disposition(
+            for: navigationAction,
+            url: url
+        )
+        if authCallbackNavigationPolicy.consume(
+            disposition: authCallbackDisposition,
+            callbackURL: url,
+            sourcePageURL: webView.url,
+            cancelNavigation: { [self] in
+                clearAttemptedRequest(discardPendingBypasses: true)
+                decisionHandler(.cancel)
+            },
+            reportTerminalCancellation: {},
+            deliver: authCallbackNavigationPolicy.deliverAuthCallbackInApp,
+            completion: { [weak self, weak webView] delivered, returnURL in
+                guard let self, let webView else { return }
+#if DEBUG
+                cmuxDebugLog(
+                    "popup.nav kind=deliverNativeAuthCallbackInApp " +
+                    "delivered=\(delivered ? 1 : 0) scheme=\(url.scheme ?? "nil")"
+                )
+#endif
+                BrowserAuthCallbackNavigationPolicy.finishDelivery(
+                    delivered: delivered,
+                    returnURL: returnURL,
+                    in: webView,
+                    prepareReturnRequest: { [weak self] request in
+                        self?.recordAttemptedRequest(request)
+                    }
+                )
+            }
+        ) {
             return
         }
 
@@ -713,9 +884,17 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
             decisionHandler(.cancel)
             return
         }
+        let hasUserActivation = browserNavigationHasSimpleUserActivation()
+        subframeDownloadIntents.updateIfNeeded(navigationAction, hasUserActivation: hasUserActivation)
 
         // Only guard main-frame navigations
         guard navigationAction.targetFrame?.isMainFrame != false else {
+            if navigationAction.shouldPerformDownload {
+                let hasRecordedIntent = subframeDownloadIntents.consume(for: url)
+                guard hasUserActivation || hasRecordedIntent else { decisionHandler(.cancel); return }
+                decisionHandler(browserShouldBlockInsecureHTTPURL(url) ? .cancel : .download)
+                return
+            }
             decisionHandler(.allow)
             return
         }
@@ -725,7 +904,21 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
             #if DEBUG
             cmuxDebugLog("popup.nav.insecureHTTP url=\(url.absoluteString)")
             #endif
-            controller?.presentInsecureHTTPAlert(for: url, in: webView, decisionHandler: decisionHandler)
+            guard let controller else {
+                decisionHandler(.cancel)
+                return
+            }
+            controller.presentInsecureHTTPAlert(for: url, in: webView) { policy in
+                if policy == .allow,
+                   self.restartNavigationForUserAgentPolicyIfNeeded(
+                       navigationAction,
+                       in: webView,
+                       decisionHandler: decisionHandler
+                   ) {
+                    return
+                }
+                decisionHandler(policy)
+            }
             return
         }
 
@@ -745,7 +938,37 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         } else {
             clearAttemptedRequest()
         }
+        if restartNavigationForUserAgentPolicyIfNeeded(
+            navigationAction,
+            in: webView,
+            decisionHandler: decisionHandler
+        ) {
+            return
+        }
         decisionHandler(.allow)
+    }
+
+    private func restartNavigationForUserAgentPolicyIfNeeded(
+        _ navigationAction: WKNavigationAction,
+        in webView: WKWebView,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) -> Bool {
+        guard let controller else {
+            _ = webView.browserUserAgentPolicyRestartRequest(
+                for: navigationAction.request,
+                targetFrameIsMainFrame: navigationAction.targetFrame?.isMainFrame
+            )
+            return false
+        }
+
+        return webView.restartNavigationForBrowserUserAgentPolicyIfNeeded(
+            request: navigationAction.request,
+            targetFrameIsMainFrame: navigationAction.targetFrame?.isMainFrame,
+            decisionHandler: decisionHandler,
+            startReplacement: { restartRequest in
+                controller.requestNavigation(restartRequest, in: webView)
+            }
+        )
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -755,13 +978,13 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         if activeSSLTrustBypassReplayRequest != nil || activeSSLTrustBypassErrorPageRetryRequest != nil {
             clearAttemptedRequest(discardPendingBypasses: true)
-        } else if activeErrorPageDisplayURL == nil {
+        } else if activeErrorPageDisplayURL == nil && activePolicyBlockedURL == nil {
             clearAttemptedRequest()
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if activeErrorPageDisplayURL == nil {
+        if activeErrorPageDisplayURL == nil && activePolicyBlockedURL == nil {
             clearAttemptedRequest()
         }
     }
@@ -796,8 +1019,18 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
-        if !navigationResponse.isForMainFrame {
-            decisionHandler(.allow)
+        let decisionHandler = BrowserNavigationResponseDecisionHandler(
+            decisionHandler,
+            fallbackPolicy: WKNavigationResponsePolicy.cancel,
+            label: "PopupNavigationDelegate.navigationResponse"
+        ).closure
+
+        if let url = navigationResponse.response.url,
+           !BrowserURLAllowlistPolicy(defaults: .standard).allows(url) {
+            decisionHandler(.cancel)
+            if navigationResponse.isForMainFrame {
+                blockURLAllowlistNavigation(url, in: webView)
+            }
             return
         }
 
@@ -808,13 +1041,39 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         }
 
         let contentDisposition = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
-        if BrowserDownloadFilenameResolver().navigationResponseDownloadReason(
-            mimeType: navigationResponse.response.mimeType, canShowMIMEType: navigationResponse.canShowMIMEType, contentDisposition: contentDisposition
+        let filenameResolver = BrowserDownloadFilenameResolver()
+        let isUserActivatedPreviouslyRenderedSubframePDF = subframeDownloadIntents
+            .consumeUserActivatedPreviouslyRenderedSubframePDF(
+                responseURL: navigationResponse.response.url,
+                mimeType: navigationResponse.response.mimeType,
+                isForMainFrame: navigationResponse.isForMainFrame
+            )
+        let allowsSubframeDownload = navigationResponse.isForMainFrame
+            || subframeDownloadIntents.consume(for: navigationResponse.response.url)
+            || isUserActivatedPreviouslyRenderedSubframePDF
+        if filenameResolver.navigationResponseDownloadReason(
+            mimeType: navigationResponse.response.mimeType,
+            canShowMIMEType: navigationResponse.canShowMIMEType,
+            contentDisposition: contentDisposition,
+            isForMainFrame: navigationResponse.isForMainFrame,
+            allowsSubframeDownload: allowsSubframeDownload,
+            isUserActivatedPreviouslyRenderedSubframePDF: isUserActivatedPreviouslyRenderedSubframePDF
         ) != nil {
+            if !navigationResponse.isForMainFrame,
+               let url = navigationResponse.response.url,
+               browserShouldBlockInsecureHTTPURL(url) {
+                decisionHandler(.cancel)
+                return
+            }
             decisionHandler(.download)
             return
         }
 
+        subframeDownloadIntents.markRenderedSubframePDFIfNeeded(
+            responseURL: navigationResponse.response.url,
+            mimeType: navigationResponse.response.mimeType,
+            isForMainFrame: navigationResponse.isForMainFrame
+        )
         decisionHandler(.allow)
     }
 
@@ -842,6 +1101,22 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         activeSSLTrustBypassErrorPageFailedURL = nil
         recordSSLTrustBypassReplayRequest(request)
         browserLoadRequest(request, in: webView)
+    }
+
+    func blockURLAllowlistNavigation(_ url: URL, in webView: WKWebView) {
+        clearAttemptedRequest(discardPendingBypasses: true)
+        activePolicyBlockedURL = url
+        BrowserURLAllowlistBlockedPage(
+            blockedURL: url,
+            isManaged: BrowserURLAllowlistPolicy(defaults: .standard).isManaged
+        ).load(in: webView)
+        controller?.showBlockedURLAllowlist(url)
+    }
+
+    func enforceURLAllowlistPolicy(in webView: WKWebView) {
+        guard let url = webView.url,
+              !BrowserURLAllowlistPolicy(defaults: .standard).allows(url) else { return }
+        blockURLAllowlistNavigation(url, in: webView)
     }
 
     private func recordSSLTrustBypassReplayRequest(_ request: URLRequest) {
@@ -888,6 +1163,14 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
+        if controller?.refusesProxyAuthenticationChallenges == true {
+            let disposition = ManagedProxySessionDelegate.disposition(for: challenge.protectionSpace)
+            if disposition == .cancelAuthenticationChallenge {
+                completionHandler(disposition, nil)
+                return
+            }
+        }
+
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
            let trust = challenge.protectionSpace.serverTrust,
            BrowserSSLTrustScope(protectionSpace: challenge.protectionSpace) != nil {
@@ -903,22 +1186,23 @@ private class PopupUIDelegate: NSObject, WKUIDelegate {
             startPrompt: { finishPrompt, registerCancelPrompt in
                 browserHandleHTTPBasicAuthenticationChallenge(
                     in: webView, challenge: challenge,
-                    registerCancelPrompt: registerCancelPrompt,
-                    completionHandler: finishPrompt
+                    registerCancelPrompt: registerCancelPrompt, completionHandler: finishPrompt
                 )
             },
             completionHandler: completionHandler
-        ) {
-            return
-        }
+        ) { return }
+        if clientCertificateAuthenticationController.handle(
+            challenge: challenge, in: webView, completionHandler: completionHandler
+        ) { return }
 
-        // Parity with main browser: performDefaultHandling enables system keychain
-        // lookups, MDM client certs, and SSO extensions (e.g. Microsoft Entra ID).
         completionHandler(.performDefaultHandling, nil)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         controller?.handleWebContentProcessTermination(for: webView)
+    }
+    func recordSubframeDownloadIntent(_ url: URL) {
+        subframeDownloadIntents.record(url)
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {

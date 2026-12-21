@@ -74,6 +74,7 @@ struct FeedPanelView: View {
 
     @State private var filter: Filter = .actionable
     @StateObject private var viewModel = FeedPanelViewModel()
+    let chromeBackgroundColor: NSColor
 
     var body: some View {
         VStack(spacing: 0) {
@@ -103,7 +104,7 @@ struct FeedPanelView: View {
             #endif
         }
         .rightSidebarChromeBar()
-        .rightSidebarChromeBottomBorder()
+        .rightSidebarChromeBottomBorder(backgroundColor: chromeBackgroundColor)
         .reportRightSidebarChromeGeometryForBonsplitUITest(role: .secondaryBar, isVisible: true, titlebarHeight: RightSidebarChromeMetrics.secondaryBarHeight)
     }
 
@@ -272,48 +273,42 @@ private struct FeedListView: View {
         actions: FeedRowActions,
         showsLoadMore: Bool
     ) -> some View {
-        List {
-            ForEach(Array(groups.stable.enumerated()), id: \.element.id) { idx, snapshot in
-                rowSurface(
-                    snapshot: snapshot,
-                    actions: actions,
-                    showsDivider: idx < groups.stable.count - 1
-                )
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+        // List creates an AppKit-backed row host for every activity update. The
+        // activity feed can receive several updates per second while an agent is
+        // running, which makes List repeatedly rebuild attributed-string and
+        // selection overlays even though most rows are off-screen. Keep the
+        // same lazy behavior as the actionable feed and use the shared scroll
+        // surface so only visible rows are materialized.
+        ScrollView(.vertical) {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(groups.stable.enumerated()), id: \.element.id) { idx, snapshot in
+                    rowSurface(
+                        snapshot: snapshot,
+                        actions: actions,
+                        showsDivider: idx < groups.stable.count - 1
+                    )
+                }
+                if !groups.stable.isEmpty && (!groups.history.isEmpty || showsLoadMore) {
+                    rowSeparator
+                        .id("feed.activity.separator")
+                }
+                ForEach(Array(groups.history.enumerated()), id: \.element.id) { idx, snapshot in
+                    rowSurface(
+                        snapshot: snapshot,
+                        actions: actions,
+                        showsDivider: idx < groups.history.count - 1
+                    )
+                }
+                if showsLoadMore {
+                    FeedHistoryLoadMoreRow(
+                        isLoading: isLoadingOlderItems,
+                        action: onLoadOlderItems
+                    )
+                }
             }
-            if !groups.stable.isEmpty && (!groups.history.isEmpty || showsLoadMore) {
-                rowSeparator
-                    .id("feed.activity.separator")
-                    .listRowInsets(EdgeInsets())
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(Color.clear)
-            }
-            ForEach(Array(groups.history.enumerated()), id: \.element.id) { idx, snapshot in
-                rowSurface(
-                    snapshot: snapshot,
-                    actions: actions,
-                    showsDivider: idx < groups.history.count - 1
-                )
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            }
-            if showsLoadMore {
-                FeedHistoryLoadMoreRow(
-                    isLoading: isLoadingOlderItems,
-                    action: onLoadOlderItems
-                )
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
         .feedZeroScrollContentMargins()
-        .environment(\.defaultMinListRowHeight, 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -654,13 +649,14 @@ private struct FeedRowSurface: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(rowBackgroundFill)
-        .animation(.easeOut(duration: 0.14), value: isHovered)
-        .animation(.easeOut(duration: 0.14), value: isSelected)
+        // Only the hover fill fades. Selection moves with j/k and lands in
+        // the next frame, and the row content never animates.
+        .background {
+            rowBackgroundFill
+                .animation(.easeOut(duration: 0.14), value: isHovered)
+        }
         .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.14)) {
-                isHovered = hovering
-            }
+            isHovered = hovering
         }
     }
 
@@ -961,12 +957,12 @@ struct FeedRowActions {
             },
             jump: { workstreamId in
                 Task { @MainActor in
-                    _ = FeedCoordinator.shared.focusIfPossible(workstreamId: workstreamId)
+                    _ = await FeedCoordinator.shared.focusIfPossible(workstreamId: workstreamId)
                 }
             },
             sendText: { workstreamId, text in
                 Task { @MainActor in
-                    FeedCoordinator.shared.sendTextToWorkstream(
+                    _ = await FeedCoordinator.shared.sendTextToWorkstream(
                         workstreamId: workstreamId,
                         text: text
                     )
@@ -1092,7 +1088,7 @@ struct FeedItemRow: View, Equatable {
             Spacer(minLength: 4)
             HStack(spacing: 4) {
                 chip(
-                    text: snapshot.source.rawValue.capitalized,
+                    text: snapshot.source.displayName,
                     fg: sourceChipForeground,
                     bg: sourceChipBackground
                 )
@@ -1266,6 +1262,7 @@ struct FeedItemRow: View, Equatable {
             )
         case .stop:
             StopActionArea(
+                source: snapshot.source,
                 draft: $stopDraft,
                 focusRequest: $stopFocusRequest,
                 onFocusRow: onControlFocus,
@@ -1281,16 +1278,16 @@ struct FeedItemRow: View, Equatable {
     private var primaryTitle: String {
         switch snapshot.payload {
         case .permissionRequest(_, let toolName, _, _):
-            return "\(snapshot.source.rawValue.capitalized) · \(toolName)"
+            return "\(snapshot.source.displayName) · \(toolName)"
         case .exitPlan:
-            return "\(snapshot.source.rawValue.capitalized) · \(String(localized: "feed.kind.exitPlan", defaultValue: "Exit plan"))"
+            return "\(snapshot.source.displayName) · \(String(localized: "feed.kind.exitPlan", defaultValue: "Exit plan"))"
         case .question:
-            return "\(snapshot.source.rawValue.capitalized) · \(String(localized: "feed.kind.question", defaultValue: "Question"))"
+            return "\(snapshot.source.displayName) · \(String(localized: "feed.kind.question", defaultValue: "Question"))"
         default:
             if let title = snapshot.title, !title.isEmpty {
-                return "\(snapshot.source.rawValue.capitalized) · \(title)"
+                return "\(snapshot.source.displayName) · \(title)"
             }
-            return snapshot.source.rawValue.capitalized
+            return snapshot.source.displayName
         }
     }
 
@@ -1389,7 +1386,7 @@ private struct FeedContextBlock: View {
     }
 
     private var agentLabel: String {
-        "\(source.rawValue.capitalized):"
+        "\(source.displayName):"
     }
 }
 
@@ -1533,7 +1530,7 @@ private struct PermissionActionArea: View {
                     Text(primary)
                         .cmuxFont(size: 11, design: .monospaced)
                         .foregroundColor(.primary.opacity(0.95))
-                        .textSelection(.enabled)
+                        .copyOnlyTextSelection(for: primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -1602,6 +1599,7 @@ private struct PermissionInputPreview {
 /// Replaces the old PermissionCTAButton / PlanCTAButton /
 /// FeedPillButton trio so styling is defined in exactly one place.
 struct FeedButton: View {
+    @Environment(\.cmuxAccentColor) private var cmuxAccent
     enum Kind: String {
         /// Transparent pill that lights up on hover/selection. Used
         /// for filter bar pills and single-select option pills.
@@ -1845,7 +1843,7 @@ struct FeedButton: View {
             ? CGFloat(FeedButtonDebugSettings.compactCornerRadius)
             : CGFloat(FeedButtonDebugSettings.mediumCornerRadius)
 #else
-        return size == .compact ? 5 : 6
+        return RightSidebarChromeMetrics.buttonCornerRadius
 #endif
     }
     private var horizontalPadding: CGFloat {
@@ -1916,9 +1914,9 @@ struct FeedButton: View {
         case .light:
             return isHovered ? Color.white.opacity(0.96) : Color.white.opacity(0.88)
         case .primary:
-            return isHovered
-                ? Color(red: 0.28, green: 0.55, blue: 0.95)
-                : Color(red: 0.24, green: 0.48, blue: 0.88)
+            guard isHovered else { return cmuxAccent.color }
+            let accent = cmuxAccent.nsColor(isDark: colorScheme == .dark)
+            return Color(nsColor: accent.blended(withFraction: 0.15, of: .white) ?? accent)
         case .success:
             return isHovered
                 ? Color(red: 0.22, green: 0.72, blue: 0.42)
@@ -1950,7 +1948,7 @@ struct FeedButton: View {
         case .soft: return Color.gray
         case .dark: return Color.black
         case .light: return Color.white
-        case .primary: return Color(red: 0.24, green: 0.48, blue: 0.88)
+        case .primary: return cmuxAccent.color
         case .success: return Color(red: 0.18, green: 0.62, blue: 0.35)
         case .warning: return Color(red: 0.92, green: 0.54, blue: 0.29)
         case .destructive: return Color(red: 0.75, green: 0.22, blue: 0.22)
@@ -2115,6 +2113,22 @@ struct FeedButton: View {
 #endif
     }
 
+    /// Edge for solid pills. The white Allow Once pill sits on a white panel in
+    /// light mode and the black Deny pill on a dark panel in dark mode, so both
+    /// get a hairline in `Color.primary`, which flips with the appearance and
+    /// shows exactly where the fill matches the panel.
+    static func solidBorderOpacity(for kind: Kind) -> Double {
+        switch kind {
+        case .dark, .light: return 0.18
+        case .ghost, .soft, .primary, .success, .warning, .destructive: return 0
+        }
+    }
+
+    private var solidBorder: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            .stroke(Color.primary.opacity(Self.solidBorderOpacity(for: kind)), lineWidth: 1)
+    }
+
     @ViewBuilder
     private var buttonBorder: some View {
 #if DEBUG
@@ -2122,7 +2136,7 @@ struct FeedButton: View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         switch generation >= 0 ? FeedButtonDebugSettings.visualStyle : .solid {
         case .solid:
-            EmptyView()
+            solidBorder
         case .standardGlass:
             shape.stroke(Color.white.opacity(0.12), lineWidth: FeedButtonDebugSettings.borderWidth)
         case .standardTintedGlass:
@@ -2161,7 +2175,7 @@ struct FeedButton: View {
             EmptyView()
         }
 #else
-        EmptyView()
+        solidBorder
 #endif
     }
 
@@ -2253,8 +2267,11 @@ private struct ExitPlanActionArea: View {
             if status.isPending {
                 TextField(
                     String(
-                        localized: "feed.exitplan.feedback.placeholder",
-                        defaultValue: "Tell Claude what to change…"
+                        format: String(
+                            localized: "feed.exitplan.feedback.placeholder",
+                            defaultValue: "Tell %@ what to change…"
+                        ),
+                        source.displayName
                     ),
                     text: $feedback,
                     axis: .vertical
@@ -2459,6 +2476,7 @@ private struct FeedMarkdownInlineText: View {
 /// Claude markdown inside each line gets parsed tastefully. Heading text
 /// intentionally stays at body scale.
 private struct PlanBodyView: View {
+    @Environment(\.cmuxAccentColor) private var cmuxAccent
     let plan: String
     let rendersMarkdown: Bool
 
@@ -2491,7 +2509,7 @@ private struct PlanBodyView: View {
                         ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                             HStack(alignment: .top, spacing: 8) {
                                 Circle()
-                                    .fill(Color.blue.opacity(0.85))
+                                    .fill(cmuxAccent.color.opacity(0.85))
                                     .frame(width: 3.5, height: 3.5)
                                     .padding(.top, 5.5)
                                     .frame(width: 10, alignment: .center)
@@ -2686,7 +2704,7 @@ private struct QuestionActionArea: View {
     }
 
     private var agentLabel: String {
-        "\(source.rawValue.capitalized):"
+        "\(source.displayName):"
     }
 
     /// Long-form rendering: single question with rich options. Each
@@ -3647,11 +3665,12 @@ private struct FlowLayout: Layout {
     }
 }
 
-/// Renders a Stop event (Claude finished a turn and is waiting for
+/// Renders a Stop event (the agent finished a turn and is waiting for
 /// the next user prompt). Shows a text field + Send button that
 /// types the reply into the agent's terminal surface and presses
 /// Return — so the user can reply without switching focus.
 private struct StopActionArea: View {
+    let source: WorkstreamSource
     @Binding var draft: FeedStopDraft
     @Binding var focusRequest: Int
 
@@ -3680,14 +3699,14 @@ private struct StopActionArea: View {
                 Image(systemName: "checkmark.circle")
                     .cmuxFont(size: 10)
                     .foregroundColor(.secondary)
-                Text(String(localized: "feed.stop.label", defaultValue: "Claude finished — reply to continue"))
+                Text(String(format: String(localized: "feed.stop.label", defaultValue: "%@ finished — reply to continue"), source.displayName))
                     .cmuxFont(size: 11, weight: .medium)
                     .foregroundColor(.secondary)
             }
             FeedInlineTextField(
                 text: replyBinding,
                 focusRequest: focusRequest == 0 ? nil : focusRequest,
-                placeholder: String(localized: "feed.stop.placeholder", defaultValue: "Reply to Claude…"),
+                placeholder: String(format: String(localized: "feed.stop.placeholder", defaultValue: "Reply to %@…"), source.displayName),
                 isEnabled: true,
                 font: replyFont,
                 onFocus: onFocusRow,
@@ -3716,7 +3735,7 @@ private struct StopActionArea: View {
                 requestReplyFocus()
             }
             FeedButton(
-                label: String(localized: "feed.stop.send", defaultValue: "Send to Claude"),
+                label: String(format: String(localized: "feed.stop.send", defaultValue: "Send to %@"), source.displayName),
                 leadingIcon: "arrow.up.circle.fill",
                 kind: canSend ? .primary : .soft,
                 size: .medium,

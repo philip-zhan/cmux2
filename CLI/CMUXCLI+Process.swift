@@ -16,7 +16,7 @@ func currentCLINoSIGPIPEValue(for fd: Int32) -> Int32? {
 }
 
 private func setCLINoSIGPIPE(_ enabled: Bool, for fd: Int32) {
-    _ = fcntl(fd, F_SETNOSIGPIPE, enabled ? 1 : 0)
+    CLIWriteDescriptor(fileDescriptor: fd).setPipeNoSIGPIPE(enabled)
 }
 
 func configureCLIWriteFDNoSIGPIPE(_ fd: Int32) {
@@ -120,6 +120,7 @@ func cliRunProcess(_ process: Process) throws {
 
 func cliExecFailureErrno(_ body: () -> Void) -> Int32 {
     withCLIDefaultSIGPIPEForChildLaunch {
+        cliResetInheritedSignalStateForExec()
         body()
         return errno
     }
@@ -157,9 +158,10 @@ private func cliWriteNeedsStdioDispositionLock(_ fd: Int32) -> Bool {
 func cliWrite(_ data: Data, to handle: FileHandle, onBrokenPipe: CLIBrokenPipeDisposition) -> Bool {
     guard !data.isEmpty else { return true }
     let fd = handle.fileDescriptor
+    let descriptor = CLIWriteDescriptor(fileDescriptor: fd)
     let needsStdioDispositionLock = cliWriteNeedsStdioDispositionLock(fd)
     if !needsStdioDispositionLock {
-        configureCLIWriteFDNoSIGPIPE(fd)
+        descriptor.setPipeNoSIGPIPE(true)
     }
 
     return data.withUnsafeBytes { rawBuffer in
@@ -173,12 +175,12 @@ func cliWrite(_ data: Data, to handle: FileHandle, onBrokenPipe: CLIBrokenPipeDi
             let errorCode: Int32
             if needsStdioDispositionLock {
                 cliStdioDispositionLock.lock()
-                configureCLIWriteFDNoSIGPIPE(fd)
-                written = Darwin.write(fd, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                descriptor.setPipeNoSIGPIPE(true)
+                written = descriptor.write(baseAddress.advanced(by: offset), count: rawBuffer.count - offset)
                 errorCode = written < 0 ? errno : 0
                 cliStdioDispositionLock.unlock()
             } else {
-                written = Darwin.write(fd, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                written = descriptor.write(baseAddress.advanced(by: offset), count: rawBuffer.count - offset)
                 errorCode = written < 0 ? errno : 0
             }
 
@@ -198,7 +200,7 @@ func cliWrite(_ data: Data, to handle: FileHandle, onBrokenPipe: CLIBrokenPipeDi
                     return false
                 }
                 continue
-            case EPIPE:
+            case EPIPE, EBADF, ECONNRESET:
                 switch onBrokenPipe {
                 case .exit(let code):
                     Darwin._exit(code)
@@ -273,6 +275,32 @@ private final class CLIProcessOutputBuffer: @unchecked Sendable {
         lock.unlock()
     }
 
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    /// Reads `handle` to EOF, appending each chunk as it arrives so a caller
+    /// that stops waiting early still sees what was already written.
+    func appendToEndOfFile(from handle: FileHandle) {
+        let fileDescriptor = handle.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: FileHandle.processPipeReadChunkSize)
+        while true {
+            let count = chunk.withUnsafeMutableBytes { pointer -> Int in
+                guard let baseAddress = pointer.baseAddress else { return 0 }
+                return Darwin.read(fileDescriptor, baseAddress, pointer.count)
+            }
+            if count > 0 {
+                append(Data(chunk[0..<count]))
+            } else if count < 0, errno == EINTR {
+                continue
+            } else {
+                return
+            }
+        }
+    }
+
     func get() -> Data {
         lock.lock()
         let current = data
@@ -282,12 +310,20 @@ private final class CLIProcessOutputBuffer: @unchecked Sendable {
 }
 
 enum CLIProcessRunner {
+    /// How long a bounded run waits for its output readers to reach EOF once
+    /// the process has exited or been killed.
+    static let timedOutReaderGracePeriod: TimeInterval = 1
+
+    /// With `boundsOutputCollection` and a `timeout`, output collection is
+    /// bounded on a normal exit too, so a descendant that keeps the pipes
+    /// open can't hold the call past `timeout` plus the grace period.
     static func runProcess(
         executablePath: String,
         arguments: [String],
         stdinText: String? = nil,
         currentDirectoryPath: String? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        boundsOutputCollection: Bool = false
     ) -> CLIProcessResult {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
@@ -321,11 +357,11 @@ enum CLIProcessRunner {
         let stderrBuffer = CLIProcessOutputBuffer()
 
         DispatchQueue.global(qos: .utility).async {
-            stdoutBuffer.set(stdoutPipe.fileHandleForReading.readDataToEndOfFileOrEmpty())
+            stdoutBuffer.appendToEndOfFile(from: stdoutPipe.fileHandleForReading)
             stdoutFinished.signal()
         }
         DispatchQueue.global(qos: .utility).async {
-            stderrBuffer.set(stderrPipe.fileHandleForReading.readDataToEndOfFileOrEmpty())
+            stderrBuffer.appendToEndOfFile(from: stderrPipe.fileHandleForReading)
             stderrFinished.signal()
         }
 
@@ -361,11 +397,27 @@ enum CLIProcessRunner {
             timedOut = false
         }
 
-        stdoutFinished.wait()
-        stderrFinished.wait()
+        let isBoundedOutputCollection = timedOut || (boundsOutputCollection && timeout != nil)
+        if isBoundedOutputCollection {
+            // A descendant can outlive the launcher and keep the pipes open,
+            // which would hold the readers off EOF forever. Give them a short
+            // grace period and return whatever was read by then.
+            let readerDeadline = DispatchTime.now() + timedOutReaderGracePeriod
+            _ = stdoutFinished.wait(timeout: readerDeadline)
+            _ = stderrFinished.wait(timeout: readerDeadline)
+        } else {
+            stdoutFinished.wait()
+            stderrFinished.wait()
+        }
 
-        let stdout = String(data: stdoutBuffer.get(), encoding: .utf8) ?? ""
-        var stderr = String(data: stderrBuffer.get(), encoding: .utf8) ?? ""
+        let stdoutData = stdoutBuffer.get()
+        let stderrData = stderrBuffer.get()
+        let stdout = isBoundedOutputCollection
+            ? String(decoding: stdoutData, as: UTF8.self)
+            : (String(data: stdoutData, encoding: .utf8) ?? "")
+        var stderr = isBoundedOutputCollection
+            ? String(decoding: stderrData, as: UTF8.self)
+            : (String(data: stderrData, encoding: .utf8) ?? "")
         if timedOut {
             let timeoutMessage = "process timed out"
             if stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

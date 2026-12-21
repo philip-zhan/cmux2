@@ -22,16 +22,6 @@ import CmuxGit
         return service
     }
 
-    private func waitUntil(maxYields: Int = 5_000, _ predicate: () -> Bool) async -> Bool {
-        for _ in 0..<maxYields {
-            if predicate() {
-                return true
-            }
-            await Task.yield()
-        }
-        return predicate()
-    }
-
     /// The initial probe's retry offsets [0, 0.5, 1.5, 3, 6, 10] are absolute
     /// offsets from scheduling time, walked as sequential clock gaps. The
     /// reader gate stays closed so no snapshot applies mid-walk (an applied
@@ -40,6 +30,7 @@ import CmuxGit
     @Test func initialProbeWalksRetryOffsetsAsSequentialGaps() async throws {
         let host = RecordingSidebarGitHost()
         let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/tmp/probe-test")
+        host.workspaces[0].state.isRemote = true
         let clock = ManualGitPollClock()
         let reader = GatedMetadataReader(metadata: .nonRepository, gated: true)
         let service = makeService(host: host, reader: reader, clock: clock)
@@ -60,11 +51,41 @@ import CmuxGit
         await reader.openGate()
     }
 
-    /// A remote workspace never schedules the initial probe.
-    @Test func remoteWorkspaceSkipsInitialProbe() async throws {
+    @Test func initialProbeDefersWhileTerminalTypingIsActive() async throws {
+        let host = RecordingSidebarGitHost()
+        let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/tmp/probe-typing")
+        host.terminalTypingActive = true
+        let clock = ManualGitPollClock()
+        let reader = GatedMetadataReader(metadata: .repository(branch: "main", isDirty: false), gated: true)
+        let service = makeService(host: host, reader: reader, clock: clock)
+
+        service.scheduleInitialWorkspaceGitMetadataRefreshIfPossible(
+            workspaceId: workspaceId,
+            panelId: panelId,
+            reason: "test"
+        )
+
+        await clock.waitForSleeper()
+        await clock.resumeNext()
+        await Task.yield()
+        #expect(await reader.probedDirectories.isEmpty)
+        for _ in 0..<5 { await Task.yield() }
+        await clock.waitForSleeper()
+        #expect(await clock.recordedDurations.last == SidebarGitMetadataService.terminalTypingQuietInterval)
+
+        host.terminalTypingActive = false
+        await clock.waitForSleeper()
+        await clock.resumeNext()
+        #expect(await reader.waitForProbe())
+        await reader.openGate()
+    }
+
+    /// A remote terminal panel never schedules the initial local probe.
+    @Test func remoteTerminalPanelSkipsInitialProbe() async throws {
         let host = RecordingSidebarGitHost()
         let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/tmp/remote")
         host.workspaces[0].state.isRemote = true
+        host.workspaces[0].state.panels[panelId]?.isRemoteTerminal = true
         let clock = ManualGitPollClock()
         let service = makeService(
             host: host,
@@ -80,6 +101,130 @@ import CmuxGit
 
         #expect(await clock.recordedDurations.isEmpty)
         #expect(service.activeWorkspaceGitProbePanelIds(workspaceId: workspaceId).isEmpty)
+    }
+
+    @Test func remoteWorkspaceBranchReportDoesNotScheduleLocalProbe() async throws {
+        let host = RecordingSidebarGitHost()
+        host.pollingEnabled = true
+        let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/tmp/remote")
+        host.workspaces[0].state.isRemote = true
+        host.workspaces[0].state.panels[panelId]?.hasTrustedRemoteDirectory = true
+        let clock = ManualGitPollClock()
+        let reader = GatedMetadataReader(metadata: .repository(branch: "local-main", isDirty: true))
+        let pullRequestProbing = RecordingPullRequestProbing()
+        let service = makeService(
+            host: host,
+            reader: reader,
+            clock: clock,
+            pullRequestProbing: pullRequestProbing
+        )
+
+        service.updateSurfaceGitBranch(
+            workspaceId: workspaceId,
+            panelId: panelId,
+            branch: "remote-main",
+            isDirty: false
+        )
+
+        #expect(host.workspaces[0].state.panels[panelId]?.branch == SidebarPanelGitBranch(
+            branch: "remote-main",
+            isDirty: false
+        ))
+        service.refreshTrackedWorkspaceGitMetadata(reason: "manualRefresh")
+        #expect(await clock.recordedDurations.isEmpty)
+        #expect(await reader.probedDirectories.isEmpty)
+        #expect(service.activeWorkspaceGitProbePanelIds(workspaceId: workspaceId).isEmpty)
+        #expect(pullRequestProbing.scheduledRefreshes.isEmpty)
+    }
+
+    /// Metadata received before directory provenance is established cannot be
+    /// attributed to the first trusted path (including a restored local fallback).
+    @Test(arguments: [nil, "/local/fallback"] as [String?])
+    func firstTrustedRemoteDirectoryClearsUnboundMetadata(previousDirectory: String?) async throws {
+        let host = RecordingSidebarGitHost()
+        host.pollingEnabled = true
+        let (workspaceId, panelId) = host.addWorkspace(panelDirectory: previousDirectory)
+        host.workspaces[0].state.isRemote = true
+        host.workspaces[0].state.panels[panelId]?.isRemoteTerminal = true
+        let clock = ManualGitPollClock()
+        let pullRequestProbing = RecordingPullRequestProbing()
+        let service = makeService(
+            host: host,
+            reader: GatedMetadataReader(metadata: .repository(branch: "local-main")),
+            clock: clock,
+            pullRequestProbing: pullRequestProbing
+        )
+        let badge = SidebarPullRequestBadge(
+            number: 7277,
+            label: "PR",
+            url: URL(string: "https://github.com/manaflow-ai/cmux/pull/7277")!,
+            status: .open,
+            branch: "remote-main"
+        )
+
+        service.updateSurfaceGitBranch(
+            workspaceId: workspaceId,
+            panelId: panelId,
+            branch: "remote-main",
+            isDirty: false
+        )
+        host.updatePanelPullRequest(workspaceId: workspaceId, panelId: panelId, badge: badge)
+        service.updateRemoteSurfaceDirectory(
+            workspaceId: workspaceId,
+            panelId: panelId,
+            directory: "/srv/project",
+            displayLabel: nil
+        )
+
+        #expect(host.workspaces[0].state.panels[panelId]?.branch == nil)
+        #expect(host.workspaces[0].state.panels[panelId]?.badge == nil)
+        #expect(pullRequestProbing.scheduledRefreshes.isEmpty)
+        #expect(host.events.contains(.clearGitBranch(workspaceId, panelId)))
+        #expect(host.events.contains(.clearPullRequestBadge(workspaceId, panelId)))
+    }
+
+    @Test func trustedRemoteDirectoryChangeClearsStaleMetadataWithoutLocalProbe() async throws {
+        let host = RecordingSidebarGitHost()
+        host.pollingEnabled = true
+        let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/srv/old")
+        host.workspaces[0].state.isRemote = true
+        host.workspaces[0].state.panels[panelId]?.hasTrustedRemoteDirectory = true
+        host.workspaces[0].state.panels[panelId]?.isRemoteTerminal = true
+        host.workspaces[0].state.panels[panelId]?.branch = SidebarPanelGitBranch(
+            branch: "old-main",
+            isDirty: true
+        )
+        let badge = SidebarPullRequestBadge(
+            number: 7000,
+            label: "PR",
+            url: URL(string: "https://github.com/manaflow-ai/cmux/pull/7000")!,
+            status: .open,
+            branch: "old-main"
+        )
+        host.workspaces[0].state.panels[panelId]?.badge = badge
+        let clock = ManualGitPollClock()
+        let pullRequestProbing = RecordingPullRequestProbing()
+        let service = makeService(
+            host: host,
+            reader: GatedMetadataReader(metadata: .repository(branch: "local-main")),
+            clock: clock,
+            pullRequestProbing: pullRequestProbing
+        )
+
+        service.updateSurfaceDirectory(
+            workspaceId: workspaceId,
+            panelId: panelId,
+            directory: "/srv/new",
+            displayLabel: nil
+        )
+
+        #expect(host.workspaces[0].state.panels[panelId]?.branch == nil)
+        #expect(host.workspaces[0].state.panels[panelId]?.badge == nil)
+        #expect(host.events.contains(.clearGitBranch(workspaceId, panelId)))
+        #expect(host.events.contains(.clearPullRequestBadge(workspaceId, panelId)))
+        service.refreshTrackedWorkspaceGitMetadata(reason: "manualRefresh")
+        #expect(await clock.recordedDurations.isEmpty)
+        #expect(pullRequestProbing.scheduledRefreshes.isEmpty)
     }
 
     /// A repository probe projects the branch (with dirty flag) onto the
@@ -243,10 +388,8 @@ import CmuxGit
         #expect(service.workspaceGitProbeRerunPending(for: key))
         await reader.openGate()
 
-        for _ in 0..<500 {
-            let immediateProbeSleeps = await clock.recordedDurations.filter { $0 == 0 }.count
-            if immediateProbeSleeps >= 3 { break }
-            await Task.yield()
+        _ = await waitUntil("three immediate probe sleeps") {
+            await clock.recordedDurations.filter { $0 == 0 }.count >= 3
         }
         let immediateProbeSleeps = await clock.recordedDurations.filter { $0 == 0 }.count
 
@@ -308,7 +451,7 @@ import CmuxGit
 
         // Wait until the snapshot probe has started reading, then move the
         // panel to a different directory before letting the read finish.
-        #expect(await reader.waitForTrackedPathEventGenerationProbe())
+        #expect(await reader.waitForProbe())
         host.workspaces[0].state.panels[panelId]?.directory = "/tmp/new"
         await reader.openGate()
 
@@ -336,7 +479,7 @@ import CmuxGit
             pullRequestProbing: pullRequestProbing
         )
 
-        host.watchEnabled = false
+        host.gitMetadataActivity = .disabled
         service.sidebarGitMetadataWatchSettingsDidChange()
 
         #expect(host.events.contains(.clearAllGitMetadata))
@@ -368,5 +511,30 @@ import CmuxGit
 
         #expect(service.activeWorkspaceGitProbePanelIds(workspaceId: workspaceId).isEmpty)
         #expect(pullRequestProbing.clearedTrackingWorkspaceIds == [workspaceId])
+    }
+
+    @Test func resetAllWorkspaceGitProbeTrackingClearsTrackedDirectoryAndSignaturesOnce() {
+        let host = RecordingSidebarGitHost()
+        let (workspaceId, panelId) = host.addWorkspace(panelDirectory: "/tmp/repo")
+        let pullRequestProbing = RecordingPullRequestProbing()
+        let service = makeService(
+            host: host,
+            reader: GatedMetadataReader(metadata: .nonRepository),
+            clock: ManualGitPollClock(),
+            pullRequestProbing: pullRequestProbing
+        )
+        let key = WorkspaceGitProbeKey(workspaceId: workspaceId, panelId: panelId)
+        service.workspaceGitTrackedDirectoryByKey[key] = "/tmp/repo"
+        service.workspaceGitCleanIndexSignatureByKey[key] = "index"
+        service.workspaceGitCleanIndexContentSignatureByKey[key] = "content"
+        service.workspaceGitHeadSignatureByKey[key] = "head"
+
+        service.resetAllWorkspaceGitProbeTracking()
+
+        #expect(service.workspaceGitTrackedDirectoryByKey.isEmpty)
+        #expect(service.workspaceGitCleanIndexSignatureByKey.isEmpty)
+        #expect(service.workspaceGitCleanIndexContentSignatureByKey.isEmpty)
+        #expect(service.workspaceGitHeadSignatureByKey.isEmpty)
+        #expect(pullRequestProbing.resetCount == 1)
     }
 }
